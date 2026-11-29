@@ -2,6 +2,7 @@
 // This software is provided "as is", without warranty of any kind. Use at your own risk.
 // See the LICENSE file for the full license text.
 
+using System.Collections.Frozen;
 using System.Globalization;
 using System.Runtime.ExceptionServices;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
@@ -27,13 +28,14 @@ namespace Elekto.Mcp.Sql.Data;
 /// Server will, so a ';' inside a string stays in the string and a subquery stays an expression.
 /// </para>
 /// <para>
-/// Besides whatever does not parse as the clause it stands for, three things are refused: comments,
+/// Besides whatever does not parse as the clause it stands for, four things are refused: comments,
 /// which no condition needs and which are the means to hide the rest of a command; OPENROWSET,
 /// OPENDATASOURCE and OPENQUERY, which reach past the connection query_table was given, to run a
-/// query text on a server (this one included) or to read a file on it; and NEXT VALUE FOR, which
-/// advances a sequence. Calls to functions are accepted: SQL Server does not let a user-defined
-/// function modify the database, and reading through the database's own functions is part of
-/// reading it.
+/// query text on a server (this one included) or to read a file on it; the system functions in
+/// <see cref="RefusedFunctions"/>, which do the same through a path or a query text they are handed;
+/// and NEXT VALUE FOR, which advances a sequence. Calls to other functions are accepted: SQL Server
+/// does not let a user-defined function modify the database, and reading through the database's own
+/// functions is part of reading it.
 /// </para>
 /// <para>
 /// The whole command is parsed once more before it is sent, and must be exactly one SELECT. When
@@ -75,6 +77,41 @@ internal static class ClauseValidator
     /// <summary>The statement an <c>order_by</c> is parsed inside of. It is never sent anywhere.</summary>
     private const string OrderByScaffold = "SELECT 1 ORDER BY ";
 
+    /// <summary>
+    /// System functions refused by name, each with what it does. All but one read a file, or a URL,
+    /// at a path they are handed: a path such as <c>\\host\share\x</c> makes SQL Server open it on
+    /// that machine and sign in there as its service account, which hands the machine credentials to
+    /// crack or relay. On SQL Server 2025, sys.dm_os_file_exists did so for a login with no server
+    /// permission at all (sys.dm_os_enumerate_filesystem answered that login too, with no rows), and
+    /// sys.fn_xe_file_target_read_file for one with the VIEW SERVER STATE the README recommends; the
+    /// others asked for more (VIEW SERVER SECURITY AUDIT, ALTER TRACE, db_owner). The remaining one
+    /// compiles a query text handed to it in a string, where the checks on tokens cannot see.
+    /// </summary>
+    /// <remarks>
+    /// Matched on every identifier in the clause, whatever its schema or database: each way of calling
+    /// one of these (<c>sys.x(...)</c>, <c>master.sys.x(...)</c>, <c>x(...)</c>, the legacy
+    /// <c>::x(...)</c>, in FROM, in APPLY or as a scalar call) builds a different node, but every one
+    /// carries the name in an <see cref="Identifier"/>.
+    /// </remarks>
+    private static readonly FrozenDictionary<string, string> RefusedFunctions = new Dictionary<string, string>
+    {
+        ["dm_exec_describe_first_result_set"] = QueryText,
+        ["dm_os_enumerate_filesystem"] = PathReader,
+        ["dm_os_file_exists"] = PathReader,
+        ["fn_dump_dblog"] = PathReader,
+        ["fn_dump_dblog_xtp"] = PathReader,
+        ["fn_filelog"] = PathReader,
+        ["fn_full_dblog"] = PathReader,
+        ["fn_get_audit_file"] = PathReader,
+        ["fn_get_audit_file_v2"] = PathReader,
+        ["fn_ledger_retrieve_digests_from_url"] = PathReader,
+        ["fn_trace_gettable"] = PathReader,
+        ["fn_xe_file_target_read_file"] = PathReader,
+    }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+
+    private const string PathReader = "reads a file or a URL at a path it is handed, and a path can point to another machine";
+    private const string QueryText = "compiles a query text handed to it in a string, where nothing checks it";
+
     /// <summary>Refuses a <c>where</c> that is not exactly one boolean expression that only reads.</summary>
     /// <exception cref="ToolInputException">The text is anything else, or too long.</exception>
     public static void RequireBooleanExpression(string where)
@@ -110,7 +147,7 @@ internal static class ClauseValidator
                 WhereHint,
                 new { where = WhereExample });
 
-        RefuseWrites(expression, "where");
+        RefuseReach(expression, "where", WhereExample);
     }
 
     private static void CheckOrderByList(string orderBy)
@@ -143,7 +180,7 @@ internal static class ClauseValidator
                 + "OPTION or FOR clause.",
                 new { order_by = OrderByExample });
 
-        RefuseWrites(clause, "order_by");
+        RefuseReach(clause, "order_by", OrderByExample);
     }
 
     private static void CheckSingleSelect(string sql)
@@ -154,7 +191,7 @@ internal static class ClauseValidator
                           && errors.Count == 0
                           && Statements(script) is [SelectStatement { Into: null, WithCtesAndXmlNamespaces: null, QueryExpression: QuerySpecification } select]
                           && RefusedToken(script.ScriptTokenStream) is null
-                          && FindWrite(select) is null;
+                          && FindReach(select) is null;
         if (!isOneSelect)
             throw new ToolInputException(
                 "The command assembled from these parameters is not a single SELECT, so it was not sent"
@@ -256,33 +293,54 @@ internal static class ClauseValidator
             or TSqlTokenType.Semicolon or TSqlTokenType.ProcNameSemicolon
             or TSqlTokenType.OpenRowSet or TSqlTokenType.OpenDataSource or TSqlTokenType.OpenQuery);
 
-    private static void RefuseWrites(TSqlFragment clause, string parameter)
+    private static void RefuseReach(TSqlFragment clause, string parameter, string example)
     {
-        if (FindWrite(clause) is null) return;
-
-        throw new ToolInputException(
-            $"'{parameter}' uses NEXT VALUE FOR, which advances a sequence.",
-            "query_table only reads. The last value a sequence handed out is current_value in "
-            + "sys.sequences, which query_table can read.",
-            new { table = "sequences", schema = "sys", columns = "name, current_value" });
+        switch (FindReach(clause))
+        {
+            case null:
+                return;
+            case NextValueForExpression:
+                throw new ToolInputException(
+                    $"'{parameter}' uses NEXT VALUE FOR, which advances a sequence.",
+                    "query_table only reads. The last value a sequence handed out is current_value in "
+                    + "sys.sequences, which query_table can read.",
+                    new { table = "sequences", schema = "sys", columns = "name, current_value" });
+            case Identifier function:
+                throw new ToolInputException(
+                    $"'{parameter}' calls sys.{function.Value.ToLowerInvariant()}, which {RefusedFunctions[function.Value]}.",
+                    "query_table reads tables and views, and does not accept the system functions that open "
+                    + "a path or compile a query text of their own: on a path such as \\\\host\\share, SQL "
+                    + "Server signs in to that host as its service account. To see an object's columns, use "
+                    + "get_table_schema.",
+                    new Dictionary<string, string> { [parameter] = example });
+        }
     }
 
-    /// <summary>The first part of <paramref name="fragment"/> that would change something, or null.</summary>
-    private static TSqlFragment? FindWrite(TSqlFragment fragment)
+    /// <summary>
+    /// The first part of <paramref name="fragment"/> that would change something or reach past the
+    /// connection, or null when there is none.
+    /// </summary>
+    private static TSqlFragment? FindReach(TSqlFragment fragment)
     {
-        var finder = new WriteFinder();
+        var finder = new ReachFinder();
         fragment.Accept(finder);
         return finder.Found;
     }
 
     /// <summary>
-    /// Finds what writes from inside an expression. Statements that write cannot appear in one, and
-    /// SELECT ... INTO cannot either; NEXT VALUE FOR is what is left.
+    /// Finds, inside an expression, what writes or reaches past the connection. Statements that write
+    /// cannot appear in one, and SELECT ... INTO cannot either; NEXT VALUE FOR is what is left of
+    /// writing. Reaching out is a call to one of <see cref="RefusedFunctions"/>.
     /// </summary>
-    private sealed class WriteFinder : TSqlFragmentVisitor
+    private sealed class ReachFinder : TSqlFragmentVisitor
     {
         public TSqlFragment? Found { get; private set; }
 
         public override void Visit(NextValueForExpression node) => Found ??= node;
+
+        public override void Visit(Identifier node)
+        {
+            if (RefusedFunctions.ContainsKey(node.Value)) Found ??= node;
+        }
     }
 }

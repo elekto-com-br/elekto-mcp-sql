@@ -841,6 +841,17 @@ server version.
   `OPENDATASOURCE`, `OPENQUERY` and `NEXT VALUE FOR` are refused, and so is a clause longer than
   16,384 characters. Up to 2.3.5 neither clause was checked: either could close the clause it went
   into and append a statement of its own, which SQL Server ran whenever the login was allowed to.
+- The system functions that open a file or a URL at a path they are given are refused as well:
+  `sys.dm_os_file_exists`, `sys.dm_os_enumerate_filesystem`, `sys.fn_xe_file_target_read_file`,
+  `sys.fn_get_audit_file` and `sys.fn_get_audit_file_v2`, `sys.fn_trace_gettable`,
+  `sys.fn_dump_dblog` and `sys.fn_dump_dblog_xtp`, `sys.fn_filelog`, `sys.fn_full_dblog` and
+  `sys.fn_ledger_retrieve_digests_from_url`. Given a path such as `\\host\share\file`, SQL Server
+  opens it on that host and signs in there as its service account, handing the host credentials
+  to crack or relay. On SQL Server 2025, `sys.dm_os_file_exists` does so for a login with no server
+  permission at all, and `sys.fn_xe_file_target_read_file` for one with the `VIEW SERVER STATE`
+  that [Recommended permissions](#recommended-permissions) suggests. So is
+  `sys.dm_exec_describe_first_result_set`, which compiles a query text handed to it in a string,
+  out of the parser's reach.
 - The parser checks the shape of the command, not what the login may do: what a query can read,
   and what the functions it calls do, is still up to the login's permissions. Keep the login
   read-only; `check_permissions` reports `write_access`.
