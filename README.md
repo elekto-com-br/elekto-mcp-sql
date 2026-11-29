@@ -829,11 +829,21 @@ server version.
 
 ## Limits and Security
 
-- Read-only: only SELECT on tables and views. DML and procedure/function execution are not supported.
+- Read-only: the tools only read, with SELECT on tables, views and the catalog. No tool runs DML or
+  executes a procedure.
 - `query_table` builds SQL internally from validated parameters. Identifiers (table, schema,
   columns) are validated against a regular expression before being composed into SQL.
-- The WHERE clause is accepted as free text (necessary for flexibility), but DML is impossible
-  since the command is always built as `SELECT TOP n ... FROM [t] WHERE ...`.
+- `where` and `order_by` are accepted as free text, for flexibility, but not as just any text.
+  Before anything is sent, Microsoft's T-SQL parser
+  ([ScriptDom](https://github.com/microsoft/SqlScriptDOM)) must read `where` as one boolean
+  expression and `order_by` as one ORDER BY list, and the assembled command as a single SELECT.
+  Functions and subqueries are accepted; a second statement, a `;`, a comment, `OPENROWSET`,
+  `OPENDATASOURCE`, `OPENQUERY` and `NEXT VALUE FOR` are refused, and so is a clause longer than
+  16,384 characters. Up to 2.3.5 neither clause was checked: either could close the clause it went
+  into and append a statement of its own, which SQL Server ran whenever the login was allowed to.
+- The parser checks the shape of the command, not what the login may do: what a query can read,
+  and what the functions it calls do, is still up to the login's permissions. Keep the login
+  read-only; `check_permissions` reports `write_access`.
 - `max_query_rows` caps the maximum number of rows returned per database (default 10,000).
   The `top` parameter in `query_table` is always clamped to this value, and the result says
   so via `top_requested` and `truncated` rather than quietly returning a short answer.

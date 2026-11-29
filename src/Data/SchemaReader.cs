@@ -1264,7 +1264,9 @@ public sealed partial class SchemaReader
 
     /// <summary>
     /// Executes a SELECT against a table or view.
-    /// Builds the SQL internally to prevent injection on composed identifiers.
+    /// Builds the SQL internally: identifiers are validated and bracketed, and the free-text
+    /// <paramref name="where"/> and <paramref name="orderBy"/> must parse as one boolean expression and
+    /// one ORDER BY list (see <see cref="ClauseValidator"/>) before anything is sent.
     /// </summary>
     public string QueryTable(
         string table,
@@ -1304,6 +1306,11 @@ public sealed partial class SchemaReader
 
         if (samplePercent is not null && (samplePercent <= 0 || samplePercent > 100))
             throw new ArgumentException("'sample_percent' must be between 0.01 and 100.", nameof(samplePercent));
+
+        // The only free text in the command. Each must be the clause it stands for and nothing more,
+        // or it could end that clause and stack a statement of its own.
+        if (!string.IsNullOrWhiteSpace(where)) ClauseValidator.RequireBooleanExpression(where);
+        if (!string.IsNullOrWhiteSpace(orderBy)) ClauseValidator.RequireOrderByList(orderBy);
 
         var quotedTable = effectiveSchema is not null
             ? $"[{effectiveSchema}].[{table}]"
@@ -1367,8 +1374,11 @@ public sealed partial class SchemaReader
         if (skip > 0)
             sb.Append($" OFFSET {skip} ROWS FETCH NEXT {probeLimit} ROWS ONLY");
 
+        var sql = sb.ToString();
+        ClauseValidator.RequireSingleSelect(sql);
+
         using var conn = OpenConnection();
-        using var cmd = CreateCommand(conn, sb.ToString());
+        using var cmd = CreateCommand(conn, sql);
 
         List<Dictionary<string, object?>> rows;
         try
