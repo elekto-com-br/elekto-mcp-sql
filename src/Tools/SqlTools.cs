@@ -434,6 +434,108 @@ public sealed class SqlTools
         string database)
         => ToolResponse.Guard(nameof(get_optimizer_settings), () => GetReader(database).GetOptimizerSettings());
 
+    [McpServerTool(Title = "Query Store regressions and plan changes", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description(
+        "Finds the queries that got slower, vary the most or changed plan, from the Query Store: it compares " +
+        "each query's recent window with the days before it, as SSMS's Regressed Queries and Queries With High " +
+        "Variation reports do, and returns per query the executions and the average and maximum of the metric " +
+        "in each window, their ratio, the plans used in each window, whether the dominant plan changed, the " +
+        "plans compiled in the recent window and the aborted or failed executions. Use it first when a query " +
+        "or a process got slow; for one query's full history use get_query_store_history, and to find a query " +
+        "by its text or procedure use find_query_store_queries. Needs VIEW DATABASE STATE (2022+: VIEW " +
+        "DATABASE PERFORMANCE STATE), which VIEW SERVER STATE implies.")]
+    public string list_query_store_regressions(
+        [Description("Name of the database as registered in the configuration.")]
+        string database,
+        [Description("Hours in the recent window, which ends now (default 24).")]
+        int recent_hours = 24,
+        [Description("Days before the recent window to compare it with (default 7).")]
+        int history_days = 7,
+        [Description("What to compare: 'duration' (default), 'cpu', 'logical_reads' or 'physical_reads'. " +
+                     "Duration and CPU come in milliseconds, reads in 8 KB pages.")]
+        string metric = "duration",
+        [Description("Fewest executions a query needs in the recent window, and for 'regression' in the " +
+                     "history window too, to be listed (default 2).")]
+        int min_executions = 2,
+        [Description("'regression' (default): the queries slower than in the history window, worst first by " +
+                     "time added over all their recent executions; 'variation': the least stable over both " +
+                     "windows; 'plan_count': the queries that used more than one plan.")]
+        string order_by = "regression",
+        [Description("Most queries to return (default 20, at most 100).")]
+        int top = 20)
+        => ToolResponse.Guard(nameof(list_query_store_regressions), () => GetReader(database).ListQueryStoreRegressions(
+            recent_hours, history_days, Optional(metric) ?? "duration", min_executions, Optional(order_by) ?? "regression", top));
+
+    [McpServerTool(Title = "Find queries in the Query Store", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description(
+        "Finds Query Store queries by part of their text or by the procedure, function or trigger that runs " +
+        "them; with neither, the ones that took the most time in the window. Returns each one's query_id, the " +
+        "first 300 characters of its text, its number of plans, its executions with total and average " +
+        "duration, CPU and reads in the window, and its last execution. Use it to get the query_id that " +
+        "get_query_store_history takes; to find what got slower use list_query_store_regressions. Needs VIEW " +
+        "DATABASE STATE (2022+: VIEW DATABASE PERFORMANCE STATE), which VIEW SERVER STATE implies.")]
+    public string find_query_store_queries(
+        [Description("Name of the database as registered in the configuration.")]
+        string database,
+        [Description("Part of the query text. A pattern without % matches anywhere in it; add % yourself for " +
+                     "a prefix or suffix match. Empty means any text. Example: 'GenericSecurity'")]
+        string text_pattern = "",
+        [Description("Procedure, function or trigger whose statements to list, bare, with no schema prefix. " +
+                     "Empty means any query, inside a module or not. Example: 'LoadPrices'")]
+        string object_name = "",
+        [Description("Schema of object_name. Empty searches every schema. Example: 'Feeder'")]
+        string schema = "",
+        [Description("Days back to add up executions and time over (default 7).")]
+        int days = 7,
+        [Description("Most queries to return (default 20, at most 100).")]
+        int top = 20)
+        => ToolResponse.Guard(nameof(find_query_store_queries), () => GetReader(database).FindQueryStoreQueries(
+            Optional(text_pattern), Optional(object_name), Optional(schema), days, top));
+
+    [McpServerTool(Title = "Query Store history of one query", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description(
+        "Returns the Query Store history of one query: its text; the SET options it compiled with, such as " +
+        "ARITHABORT, which explain a query fast in SSMS and slow in the application; every plan with when it " +
+        "was first and last compiled and whether it is forced; and, per plan and per day, hour or Query Store " +
+        "interval, the executions, aborted and failed executions, average and maximum duration, CPU, logical " +
+        "and physical reads, DOP, rows, memory and tempdb, plus each plan's waits by category. Use it with a " +
+        "query_id from list_query_store_regressions or find_query_store_queries; to see what a plan does use " +
+        "get_query_plan_summary with its plan_id. The Query Store keeps each plan's first and last compile " +
+        "time, not every recompilation.")]
+    public string get_query_store_history(
+        [Description("Name of the database as registered in the configuration.")]
+        string database,
+        [Description("Query Store query id, from list_query_store_regressions or find_query_store_queries.")]
+        long query_id,
+        [Description("Days back to cover (default 7).")]
+        int days = 7,
+        [Description("One row per plan and per 'day' (default), 'hour' or 'interval', the Query Store's own " +
+                     "interval. Rows are capped at 400.")]
+        string granularity = "day")
+        => ToolResponse.Guard(nameof(get_query_store_history), () => GetReader(database).GetQueryStoreHistory(
+            query_id, days, Optional(granularity) ?? "day"));
+
+    [McpServerTool(Title = "Execution plan summary", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description(
+        "Summarizes one Query Store execution plan instead of returning its XML, which can run to hundreds of " +
+        "thousands of characters. Per statement: estimated rows and cost, cardinality estimator version, degree " +
+        "of parallelism, memory grant, the parameter values the plan was compiled for, the statistics the " +
+        "optimizer used with their last update and modifications, the warnings (implicit conversions, spills, " +
+        "missing statistics or join predicates), missing-index suggestions, and the operators as a compact " +
+        "tree with object, index, seek, scan or lookup, predicates, estimated rows and share of the cost. Use " +
+        "it with a plan_id from get_query_store_history or list_query_store_regressions, and compare two plans " +
+        "of a query by summarizing each; for the statistics themselves use get_table_statistics.")]
+    public string get_query_plan_summary(
+        [Description("Name of the database as registered in the configuration.")]
+        string database,
+        [Description("Query Store plan id, from get_query_store_history or list_query_store_regressions.")]
+        long plan_id,
+        [Description("Most operators to return per statement: the costliest, with every operator above them " +
+                     "(default 40, at most 200).")]
+        int max_operators = 40)
+        => ToolResponse.Guard(nameof(get_query_plan_summary), () => GetReader(database).GetQueryPlanSummary(
+            plan_id, max_operators));
+
     [McpServerTool(Title = "Compare two databases", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
         "Compares the table and column structure of two configured databases, such as development and " +

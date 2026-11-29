@@ -23,7 +23,7 @@ LF everywhere (`.gitattributes`: `* text=auto eol=lf`). Never introduce CRLF.
 - `src/Configuration/`: where connections come from (`ConnectionConfig`), the registry that lets
   the server start without any (`ConnectionRegistry`), and the guidance returned when none is
   configured (`SetupGuide`).
-- `src/Tools/SqlTools.cs`: the 23 MCP tools. `ToolResponse` turns failures into `ok: false`
+- `src/Tools/SqlTools.cs`: the 27 MCP tools. `ToolResponse` turns failures into `ok: false`
   content; `ServerInstructions` is what clients show the model on connecting.
 - `src/Data/`: `SchemaReader` holds all SQL; every query is read-only.
 - `src/.mcp/server.json`: MCP manifest packed into the NuGet package; `$version$` is replaced at

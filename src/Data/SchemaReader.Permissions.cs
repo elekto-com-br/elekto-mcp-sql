@@ -75,7 +75,8 @@ public sealed partial class SchemaReader
         bool ReadServerState,
         int ModulesVisible,
         int ModulesDefinitionHidden,
-        int ProductMajorVersion)
+        int ProductMajorVersion,
+        bool ReadDatabaseState)
     {
         /// <summary>Every procedure, function and view is visible, with its definition.</summary>
         public bool ModulesComplete => ViewDefinition;
@@ -91,6 +92,8 @@ public sealed partial class SchemaReader
     {
         // HAS_PERMS_BY_NAME answers NULL for a permission the server does not know, which is how
         // VIEW SERVER PERFORMANCE STATE reads before SQL Server 2022; then VIEW SERVER STATE decides.
+        // The same holds for VIEW DATABASE PERFORMANCE STATE and VIEW DATABASE STATE, and both count
+        // a permission implied from the server, so VIEW SERVER STATE answers yes for the database too.
         using var cmd = CreateCommand(conn, """
             SELECT
                 CAST(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DEFINITION') AS bit),
@@ -100,7 +103,9 @@ public sealed partial class SchemaReader
                                      HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE')), 0) AS bit),
                 (SELECT COUNT(*) FROM sys.sql_modules),
                 (SELECT COUNT(*) FROM sys.sql_modules WHERE definition IS NULL),
-                CAST(SERVERPROPERTY('ProductMajorVersion') AS int);
+                CAST(SERVERPROPERTY('ProductMajorVersion') AS int),
+                CAST(ISNULL(COALESCE(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DATABASE PERFORMANCE STATE'),
+                                     HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DATABASE STATE')), 0) AS bit);
             """);
         using var reader = cmd.ExecuteReader();
         reader.Read();
@@ -111,7 +116,8 @@ public sealed partial class SchemaReader
             reader.GetBoolean(3),
             reader.GetInt32(4),
             reader.GetInt32(5),
-            reader.IsDBNull(6) ? 0 : reader.GetInt32(6));
+            reader.IsDBNull(6) ? 0 : reader.GetInt32(6),
+            reader.GetBoolean(7));
     }
 
     /// <summary>
@@ -183,7 +189,8 @@ public sealed partial class SchemaReader
             ViewDefinition: !probe.ViewDefinition,
             SelectOnDatabase: !probe.SelectOnDatabase,
             SqlDependencies: !probe.ReadSqlDependencies,
-            ServerState: !probe.ReadServerState);
+            ServerState: !probe.ReadServerState,
+            DatabaseState: !probe.ReadDatabaseState);
 
         var result = new Dictionary<string, object?>
         {
@@ -310,15 +317,36 @@ public sealed partial class SchemaReader
                 missing = probe.ReadServerState ? null : ServerStatePermission(probe.ProductMajorVersion) + " on the server",
                 grant = probe.ReadServerState ? null
                     : $"USE master; GRANT {ServerStatePermission(probe.ProductMajorVersion)} TO {QuoteName(login)};"
+            },
+            new
+            {
+                area = "query_store",
+                tools = QueryStoreTools,
+                status = probe.ReadDatabaseState ? "complete" : "unavailable",
+                effect = probe.ReadDatabaseState ? null
+                    : "The Query Store tools fail: SQL Server denies the login the Query Store views.",
+                missing = probe.ReadDatabaseState ? null
+                    : DatabaseStatePermission(probe.ProductMajorVersion) + " on the database (VIEW SERVER STATE implies it)",
+                grant = probe.ReadDatabaseState ? null
+                    : $"GRANT {DatabaseStatePermission(probe.ProductMajorVersion)} TO {u};"
             }
         };
         return tools;
     }
 
+    private static readonly string[] QueryStoreTools =
+    [
+        "list_query_store_regressions", "find_query_store_queries", "get_query_store_history", "get_query_plan_summary"
+    ];
+
     /// <summary>Which permissions <see cref="BuildGrantScript"/> should grant.</summary>
-    internal sealed record GrantNeeds(bool ViewDefinition, bool SelectOnDatabase, bool SqlDependencies, bool ServerState)
+    internal sealed record GrantNeeds(
+        bool ViewDefinition, bool SelectOnDatabase, bool SqlDependencies, bool ServerState, bool DatabaseState = false)
     {
-        public bool Any => ViewDefinition || SelectOnDatabase || SqlDependencies || ServerState;
+        public bool Any => ViewDefinition || SelectOnDatabase || SqlDependencies || ServerState || DatabaseState;
+
+        /// <summary>The server permission, granted too, already implies the database one in every database.</summary>
+        public bool DatabaseStateOnItsOwn => DatabaseState && !ServerState;
     }
 
     /// <summary>
@@ -335,7 +363,7 @@ public sealed partial class SchemaReader
         if (!needs.Any) return null;
 
         var lines = new List<string>();
-        if (needs.ViewDefinition || needs.SelectOnDatabase || needs.SqlDependencies)
+        if (needs.ViewDefinition || needs.SelectOnDatabase || needs.SqlDependencies || needs.DatabaseStateOnItsOwn)
         {
             lines.Add($"USE {QuoteName(database)};");
             if (needs.SelectOnDatabase) lines.Add($"ALTER ROLE db_datareader ADD MEMBER {QuoteName(user)};");
@@ -343,6 +371,8 @@ public sealed partial class SchemaReader
             // db_datareader already carries SELECT on the view; granting it again would only be noise.
             if (needs.SqlDependencies && !needs.SelectOnDatabase)
                 lines.Add($"GRANT SELECT ON sys.sql_expression_dependencies TO {QuoteName(user)};");
+            if (needs.DatabaseStateOnItsOwn)
+                lines.Add($"GRANT {DatabaseStatePermission(productMajorVersion)} TO {QuoteName(user)};");
         }
 
         if (needs.ServerState)
@@ -360,6 +390,13 @@ public sealed partial class SchemaReader
     /// </summary>
     internal static string ServerStatePermission(int productMajorVersion) =>
         productMajorVersion >= 16 ? "VIEW SERVER PERFORMANCE STATE" : "VIEW SERVER STATE";
+
+    /// <summary>
+    /// The database-level counterpart, which the Query Store views need: SQL Server 2022 split it the same
+    /// way, and the performance half is enough.
+    /// </summary>
+    internal static string DatabaseStatePermission(int productMajorVersion) =>
+        productMajorVersion >= 16 ? "VIEW DATABASE PERFORMANCE STATE" : "VIEW DATABASE STATE";
 
     internal static string ProductName(int productMajorVersion) => productMajorVersion switch
     {
