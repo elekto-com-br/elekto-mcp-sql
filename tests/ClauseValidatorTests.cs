@@ -37,6 +37,14 @@ public class ClauseValidatorTests
     [TestCase("Ativo", TestName = "Where_Refuses_ANonBooleanExpression")]
     [TestCase("Descricao = 'unterminated", TestName = "Where_Refuses_UnterminatedString")]
     [TestCase("Ativo = 1 /* unterminated", TestName = "Where_Refuses_UnterminatedComment")]
+    [TestCase(@"EXISTS (SELECT 1 FROM sys.dm_os_file_exists(N'\\host\share\x'))", TestName = "Where_Refuses_FileExistsOnAShare")]
+    [TestCase(@"EXISTS (SELECT 1 FROM master.sys.fn_xe_file_target_read_file(N'\\host\share\*.xel', NULL, NULL, NULL))", TestName = "Where_Refuses_EventFilesNamedThroughAnotherDatabase")]
+    [TestCase(@"EXISTS (SELECT 1 FROM [sys].[FN_TRACE_GETTABLE](N'\\host\share\x.trc', DEFAULT))", TestName = "Where_Refuses_ATraceFileInBracketsAndCapitals")]
+    [TestCase(@"EXISTS (SELECT 1 FROM ::fn_trace_gettable(N'\\host\share\x.trc', DEFAULT))", TestName = "Where_Refuses_ATraceFileThroughTheLegacyForm")]
+    [TestCase(@"EXISTS (SELECT 1 FROM fn_get_audit_file(N'\\host\share\*.sqlaudit', DEFAULT, DEFAULT))", TestName = "Where_Refuses_AnAuditFileWithoutASchema")]
+    [TestCase("EXISTS (SELECT 1 FROM dbo.Instrumento i CROSS APPLY sys.dm_os_enumerate_filesystem(i.Descricao, N'*') f)", TestName = "Where_Refuses_AFolderListedThroughApply")]
+    [TestCase(@"sys.dm_os_file_exists(N'\\host\share\x') IS NULL", TestName = "Where_Refuses_AFileFunctionCalledAsAScalar")]
+    [TestCase("EXISTS (SELECT 1 FROM sys.dm_exec_describe_first_result_set(N'SELECT 1', NULL, 0))", TestName = "Where_Refuses_DescribingAQueryText")]
     public void Where_Refuses(string where)
     {
         var ex = Assert.Throws<ToolInputException>(() => ClauseValidator.RequireBooleanExpression(where));
@@ -65,8 +73,49 @@ public class ClauseValidatorTests
     [TestCase("Descricao LIKE N'%Itaú%'", TestName = "Where_Accepts_AUnicodeLiteral")]
     [TestCase("Preço > 1 AND Descrição IS NOT NULL", TestName = "Where_Accepts_AccentedNamesWithoutBrackets")]
     [TestCase("Codigo = 'PETR4'\nOR Codigo = 'VALE3'", TestName = "Where_Accepts_SeveralLines")]
+    [TestCase("EXISTS (SELECT 1 FROM sys.dm_os_volume_stats(DB_ID(), 1))", TestName = "Where_Accepts_ASystemFunctionThatTakesNoPath")]
+    [TestCase("EXISTS (SELECT 1 FROM sys.dm_exec_describe_first_result_set_for_object(OBJECT_ID('dbo.Instrumento'), 0))", TestName = "Where_Accepts_DescribingAnObjectByItsId")]
+    [TestCase("Descricao <> 'sys.dm_os_file_exists'", TestName = "Where_Accepts_ARefusedFunctionNameInsideAString")]
     public void Where_Accepts(string where) =>
         Assert.DoesNotThrow(() => ClauseValidator.RequireBooleanExpression(where));
+
+    /// <remarks>
+    /// The list is spelled out here rather than read from the validator, so that dropping a name from
+    /// it fails a test instead of passing quietly.
+    /// </remarks>
+    [TestCase("dm_exec_describe_first_result_set")]
+    [TestCase("dm_os_enumerate_filesystem")]
+    [TestCase("dm_os_file_exists")]
+    [TestCase("fn_dump_dblog")]
+    [TestCase("fn_dump_dblog_xtp")]
+    [TestCase("fn_filelog")]
+    [TestCase("fn_full_dblog")]
+    [TestCase("fn_get_audit_file")]
+    [TestCase("fn_get_audit_file_v2")]
+    [TestCase("fn_ledger_retrieve_digests_from_url")]
+    [TestCase("fn_trace_gettable")]
+    [TestCase("fn_xe_file_target_read_file")]
+    public void Where_RefusesEveryFunctionThatOpensAPathOrCompilesAText(string function)
+    {
+        var ex = Assert.Throws<ToolInputException>(() =>
+            ClauseValidator.RequireBooleanExpression($"EXISTS (SELECT 1 FROM sys.{function}(N'x'))"));
+
+        Assert.That(ex!.Message, Does.StartWith($"'where' calls sys.{function}, which "));
+    }
+
+    [Test]
+    public void Where_FileFunction_IsNamedWithWhatItDoes()
+    {
+        var ex = Assert.Throws<ToolInputException>(() =>
+            ClauseValidator.RequireBooleanExpression(@"EXISTS (SELECT 1 FROM SYS.DM_OS_FILE_EXISTS(N'\\host\share\x'))"));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(ex!.Message, Is.EqualTo("'where' calls sys.dm_os_file_exists, which reads a file or a URL at a "
+                                                + "path it is handed, and a path can point to another machine."));
+            Assert.That(ex.Hint, Does.Contain("get_table_schema"));
+        });
+    }
 
     [Test]
     public void Where_ParseFailure_SaysWhereTheParserStopped()
@@ -127,6 +176,7 @@ public class ClauseValidatorTests
     [TestCase("ORDER BY InstrumentoId", TestName = "OrderBy_Refuses_TheOrderByKeywords")]
     [TestCase("(SELECT TOP 1 x FROM OPENQUERY(Remote, 'DELETE FROM dbo.Instrumento'))", TestName = "OrderBy_Refuses_OpenQuery")]
     [TestCase("NEXT VALUE FOR dbo.Sequencia", TestName = "OrderBy_Refuses_NextValueFor")]
+    [TestCase(@"(SELECT TOP 1 file_exists FROM sys.dm_os_file_exists(N'\\host\share\x'))", TestName = "OrderBy_Refuses_FileExistsOnAShare")]
     public void OrderBy_Refuses(string orderBy)
     {
         var ex = Assert.Throws<ToolInputException>(() => ClauseValidator.RequireOrderByList(orderBy));
@@ -185,6 +235,8 @@ public class ClauseValidatorTests
     [TestCase("SELECT * FROM OPENQUERY(Remote, 'DELETE FROM dbo.Instrumento')", TestName = "Command_Refuses_OpenQuery")]
     [TestCase("SELECT 1 AS a -- comment", TestName = "Command_Refuses_AComment")]
     [TestCase("SELECT 1 AS a;", TestName = "Command_Refuses_ASemicolon")]
+    [TestCase(@"SELECT TOP (101) * FROM [dbo].[Instrumento] WHERE (EXISTS (SELECT 1 FROM sys.dm_os_file_exists(N'\\host\share\x')))",
+        TestName = "Command_Refuses_FileExistsOnAShare")]
     public void Command_Refuses(string sql)
     {
         var ex = Assert.Throws<ToolInputException>(() => ClauseValidator.RequireSingleSelect(sql));
@@ -202,7 +254,8 @@ public class ClauseValidatorTests
 
     [TestCase("1=1) DELETE FROM [dbo].[Instrumento] WHERE InstrumentoId = 2 --", null, TestName = "QueryTable_StackedWhere_IsRefusedBeforeConnecting")]
     [TestCase(null, "InstrumentoId DELETE FROM [dbo].[Instrumento] --", TestName = "QueryTable_StackedOrderBy_IsRefusedBeforeConnecting")]
-    public void QueryTable_StackedStatement_IsRefusedBeforeConnecting(string? where, string? orderBy) =>
+    [TestCase(@"EXISTS (SELECT 1 FROM sys.dm_os_file_exists(N'\\host\share\x'))", null, TestName = "QueryTable_FileFunctionInWhere_IsRefusedBeforeConnecting")]
+    public void QueryTable_RefusedClause_IsRefusedBeforeConnecting(string? where, string? orderBy) =>
         Assert.Throws<ToolInputException>(() => Unreachable().QueryTable(
             "Instrumento", "dbo", columns: null, where: where, orderBy: orderBy,
             top: 10, skip: 0, maxRows: 100));
