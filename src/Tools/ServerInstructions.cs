@@ -16,7 +16,8 @@ internal static class ServerInstructions
         "get_database_overview to size a database up; list_tables, list_views, list_procedures, " +
         "list_functions and find_columns to locate objects; get_table_schema and the get_*_definition " +
         "tools for their structure and code; get_table_usage and get_dependency_graph for impact " +
-        "analysis; query_table and get_data_profile to read data. SQL Server leaves out, without any " +
+        "analysis; query_table and get_data_profile to read data; get_table_statistics and " +
+        "get_optimizer_settings when a query is slow or its plan changed. SQL Server leaves out, without any " +
         "error, objects the login has no permission on, so when a result looks short call " +
         "check_permissions. A failure comes back as content with ok: false, an error, a hint and " +
         "usually an example; correct the call from them rather than retrying it unchanged, unless the " +

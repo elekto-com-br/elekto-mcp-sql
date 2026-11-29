@@ -392,6 +392,48 @@ public sealed class SqlTools
         string schema = "")
         => ToolResponse.Guard(nameof(get_index_health), () => GetReader(database).GetIndexHealth(Optional(schema)));
 
+    [McpServerTool(Title = "Table statistics and histogram", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description(
+        "Lists the optimizer statistics of one table or indexed view: for each, its columns, when it was last " +
+        "updated, rows and rows sampled, modifications since then and how far it is from the automatic-update " +
+        "threshold. With 'statistic', also that statistic's histogram and density vector; with 'value', where " +
+        "that value falls in the histogram, and only the steps around it. Use it when an estimate looks wrong " +
+        "or a plan changed, to see what the optimizer was told about the data without reading it; for the real " +
+        "distribution use get_data_profile, which scans the table, and for the settings that decide automatic " +
+        "updates use get_optimizer_settings. The contents need SELECT on the table; each statistic says whether " +
+        "the login could read them.")]
+    public string get_table_statistics(
+        [Description("Name of the database as registered in the configuration.")]
+        string database,
+        [Description("Table or indexed view name, bare, with no schema prefix. Example: 'GenericSecurity'")]
+        string table,
+        [Description("Table schema. Empty searches every schema, and fails naming them when the name exists " +
+                     "in more than one. Example: 'Feeder'")]
+        string schema = "",
+        [Description("Name of one statistic, as this tool lists it, to also return its histogram and density " +
+                     "vector. Empty returns the list only. Example: 'IX_Price_ReferenceDate'")]
+        string statistic = "",
+        [Description("A value of the statistic's first column, to see where it falls in the histogram: on a " +
+                     "step, inside one, below the first or above the last. Needs 'statistic'. Write dates in " +
+                     "ISO 8601. Example: '2026-11-27'")]
+        string value = "")
+        => ToolResponse.Guard(nameof(get_table_statistics),
+            () => GetReader(database).GetTableStatistics(table, Optional(schema), Optional(statistic), Optional(value)));
+
+    [McpServerTool(Title = "Settings that change query plans", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description(
+        "Reports the settings that change how SQL Server compiles queries in one database: the compatibility " +
+        "level and the cardinality estimator it implies, automatic and asynchronous statistics updates, forced " +
+        "parameterization, every database scoped configuration (MAXDOP, LEGACY_CARDINALITY_ESTIMATION, " +
+        "PARAMETER_SNIFFING and the rest) with whether it is the default, the Query Store state, and on the " +
+        "server max degree of parallelism, cost threshold for parallelism and the global trace flags. Use it " +
+        "when a plan changed, or differs between two servers; for one table's statistics use " +
+        "get_table_statistics. A section the login cannot read comes back null, and 'visibility' says why.")]
+    public string get_optimizer_settings(
+        [Description("Name of the database as registered in the configuration.")]
+        string database)
+        => ToolResponse.Guard(nameof(get_optimizer_settings), () => GetReader(database).GetOptimizerSettings());
+
     [McpServerTool(Title = "Compare two databases", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
         "Compares the table and column structure of two configured databases, such as development and " +

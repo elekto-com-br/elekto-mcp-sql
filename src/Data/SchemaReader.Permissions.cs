@@ -255,12 +255,13 @@ public sealed partial class SchemaReader
             {
                 area = "tables_and_views",
                 tools = new[] { "list_tables", "list_views", "get_table_schema", "find_columns",
-                                "get_schema_summary", "compare_schemas", "query_table", "get_data_profile" },
+                                "get_schema_summary", "compare_schemas", "query_table", "get_data_profile",
+                                "get_table_statistics" },
                 status = probe.SelectOnDatabase ? "complete" : "partial",
                 effect = probe.SelectOnDatabase ? null
                     : probe.ViewDefinition
-                        ? "Every table and view is listed, but only those the login holds SELECT on can be queried or profiled."
-                        : "Only tables and views the login holds a permission on are listed, and only those it holds SELECT on can be queried.",
+                        ? "Every table and view is listed, but only those the login holds SELECT on can be queried, profiled or have their statistics read."
+                        : "Only tables and views the login holds a permission on are listed, and only those it holds SELECT on can be queried or have their statistics read.",
                 missing = probe.SelectOnDatabase ? null : "SELECT on the database (db_datareader)",
                 grant = probe.SelectOnDatabase ? null : $"ALTER ROLE db_datareader ADD MEMBER {u};"
             },
