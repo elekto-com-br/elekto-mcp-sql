@@ -836,7 +836,11 @@ server version.
 
 ## Limits and Security
 
-- Read-only: only SELECT on tables and views. DML and procedure/function execution are not supported.
+- Read-only: the server runs SELECT on tables, views, catalog views and dynamic management views, plus
+  two read-only DBCC commands: `DBCC SHOW_STATISTICS ... WITH DENSITY_VECTOR`, for the density vector in
+  `get_table_statistics`, and `DBCC TRACESTATUS(-1)`, for the global trace flags in
+  `get_optimizer_settings` (and in `get_table_statistics` below compatibility level 130). DML and
+  procedure/function execution are not supported.
 - `query_table` builds SQL internally from validated parameters. Identifiers (table, schema,
   columns) are validated against a regular expression before being composed into SQL.
 - The WHERE clause is accepted as free text (necessary for flexibility), but DML is impossible

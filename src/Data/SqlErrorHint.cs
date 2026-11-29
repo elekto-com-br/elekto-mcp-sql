@@ -128,6 +128,12 @@ internal static class SqlErrorHint
             _ => Unknown
         };
 
+    /// <summary>Whether SQL Server refused the statement for a permission the login lacks.</summary>
+    public static bool IsPermission(SqlException ex) => IsPermission(Numbers(ex));
+
+    internal static bool IsPermission(IEnumerable<int> numbers) =>
+        Classify(numbers, connecting: false) == Kind.Permission;
+
     /// <summary>
     /// The error line: what happened, the error number and SQL Server's own message. A failure to
     /// connect, a lost connection and a timeout each say so, rather than that SQL Server rejected the

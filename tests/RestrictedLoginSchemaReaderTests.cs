@@ -155,6 +155,10 @@ public class RestrictedLoginSchemaReaderTests
         Assert.That(visibility.GetProperty("unavailable").EnumerateArray()
                 .Select(u => u.GetProperty("section").GetString()),
             Is.EquivalentTo(new[] { "unused_indexes", "missing_index_suggestions" }));
+        // What SQL Server refused is a permission, which check_permissions reports and grants.
+        Assert.That(visibility.GetProperty("notes").EnumerateArray().Select(n => n.GetString()),
+            Has.Some.Contains("VIEW SERVER STATE"));
+        Assert.That(visibility.TryGetProperty("hint", out _), Is.True);
     }
 
     [Test]

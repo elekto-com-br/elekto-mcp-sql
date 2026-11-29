@@ -60,6 +60,13 @@ public sealed class SqlTools
     private static string? Optional(string value) =>
         string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
+    /// <summary>
+    /// A value to look up, as written. Empty means "not supplied", but nothing is trimmed: spaces are part of
+    /// a text value, and a value of spaces alone is how a caller reaches the empty string, which SQL Server
+    /// compares equal to it.
+    /// </summary>
+    private static string? Verbatim(string value) => string.IsNullOrEmpty(value) ? null : value;
+
     [McpServerTool(Title = "List configured databases", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
         "Lists the logical database names this server is configured to reach, with each one's row " +
@@ -395,13 +402,14 @@ public sealed class SqlTools
     [McpServerTool(Title = "Table statistics and histogram", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
         "Lists the optimizer statistics of one table or indexed view: for each, its columns, when it was last " +
-        "updated, rows and rows sampled, modifications since then and how far it is from the automatic-update " +
-        "threshold. With 'statistic', also that statistic's histogram and density vector; with 'value', where " +
-        "that value falls in the histogram, and only the steps around it. Use it when an estimate looks wrong " +
-        "or a plan changed, to see what the optimizer was told about the data without reading it; for the real " +
-        "distribution use get_data_profile, which scans the table, and for the settings that decide automatic " +
-        "updates use get_optimizer_settings. The contents need SELECT on the table; each statistic says whether " +
-        "the login could read them.")]
+        "updated, rows and rows sampled, modifications since then and how many remain before an automatic " +
+        "update (null for NORECOMPUTE, with automatic updates off, for hypothetical indexes, and for " +
+        "incremental or never-built statistics). With 'statistic', also that statistic's histogram and density vector; " +
+        "with 'value', where that value falls in the histogram, and only the steps around it. Use it when an " +
+        "estimate looks wrong or a plan changed, to see what the optimizer was told about the data without " +
+        "reading it; for the real distribution use get_data_profile, which scans the table, and for the " +
+        "settings that decide automatic updates use get_optimizer_settings. The contents need SELECT on the " +
+        "table; each statistic says whether the login could read them.")]
     public string get_table_statistics(
         [Description("Name of the database as registered in the configuration.")]
         string database,
@@ -415,10 +423,13 @@ public sealed class SqlTools
         string statistic = "",
         [Description("A value of the statistic's first column, to see where it falls in the histogram: on a " +
                      "step, inside one, below the first or above the last. Needs 'statistic'. Write dates in " +
-                     "ISO 8601. Example: '2026-11-27'")]
+                     "ISO 8601 and binary in 0x hexadecimal. It is taken as written, spaces included, so in a " +
+                     "text column ' ' finds the empty string. A value the conversion to the column's type would " +
+                     "change (text too long for it, more decimal places than it keeps, a time finer than it " +
+                     "holds) is refused rather than looked up as another. Example: '2026-11-27'")]
         string value = "")
         => ToolResponse.Guard(nameof(get_table_statistics),
-            () => GetReader(database).GetTableStatistics(table, Optional(schema), Optional(statistic), Optional(value)));
+            () => GetReader(database).GetTableStatistics(table, Optional(schema), Optional(statistic), Verbatim(value)));
 
     [McpServerTool(Title = "Settings that change query plans", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
@@ -428,7 +439,7 @@ public sealed class SqlTools
         "PARAMETER_SNIFFING and the rest) with whether it is the default, the Query Store state, and on the " +
         "server max degree of parallelism, cost threshold for parallelism and the global trace flags. Use it " +
         "when a plan changed, or differs between two servers; for one table's statistics use " +
-        "get_table_statistics. A section the login cannot read comes back null, and 'visibility' says why.")]
+        "get_table_statistics. A section that cannot be read comes back null, and 'visibility' says why.")]
     public string get_optimizer_settings(
         [Description("Name of the database as registered in the configuration.")]
         string database)
