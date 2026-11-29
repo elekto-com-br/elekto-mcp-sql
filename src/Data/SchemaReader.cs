@@ -1266,7 +1266,9 @@ public sealed partial class SchemaReader
     /// Executes a SELECT against a table or view.
     /// Builds the SQL internally: identifiers are validated and bracketed, and the free-text
     /// <paramref name="where"/> and <paramref name="orderBy"/> must parse as one boolean expression and
-    /// one ORDER BY list (see <see cref="ClauseValidator"/>) before anything is sent.
+    /// one ORDER BY list (see <see cref="ClauseValidator"/>) before anything is sent, and hold no name
+    /// that SQL Server reads as a refused system function, which is asked on the connection before the
+    /// command is sent.
     /// </summary>
     public string QueryTable(
         string table,
@@ -1309,8 +1311,8 @@ public sealed partial class SchemaReader
 
         // The only free text in the command. Each must be the clause it stands for and nothing more,
         // or it could end that clause and stack a statement of its own.
-        if (!string.IsNullOrWhiteSpace(where)) ClauseValidator.RequireBooleanExpression(where);
-        if (!string.IsNullOrWhiteSpace(orderBy)) ClauseValidator.RequireOrderByList(orderBy);
+        var whereNames = string.IsNullOrWhiteSpace(where) ? ClauseNames.None : ClauseValidator.RequireBooleanExpression(where);
+        var orderByNames = string.IsNullOrWhiteSpace(orderBy) ? ClauseNames.None : ClauseValidator.RequireOrderByList(orderBy);
 
         var quotedTable = effectiveSchema is not null
             ? $"[{effectiveSchema}].[{table}]"
@@ -1378,11 +1380,13 @@ public sealed partial class SchemaReader
         ClauseValidator.RequireSingleSelect(sql);
 
         using var conn = OpenConnection();
-        using var cmd = CreateCommand(conn, sql);
 
         List<Dictionary<string, object?>> rows;
         try
         {
+            RefuseNamesReadAsRefusedFunctions(conn, ("where", whereNames), ("order_by", orderByNames));
+
+            using var cmd = CreateCommand(conn, sql);
             rows = QueryToRows(cmd);
         }
         catch (SqlException ex)
@@ -1420,6 +1424,60 @@ public sealed partial class SchemaReader
         if (topRequested != top) envelope["top_requested"] = topRequested;
 
         return JsonSerializer.Serialize(envelope);
+    }
+
+    /// <summary>The most names compared in one round trip, under SQL Server's limit of 2,100 parameters.</summary>
+    private const int NamesPerCheck = 2_000;
+
+    /// <summary>
+    /// Refuses the clauses when SQL Server reads a name in them as one of the system functions
+    /// <see cref="ClauseValidator"/> refuses, however that name is spelled. Each name is compared with
+    /// those functions' rows in sys.all_objects, whose names compare under the collation of their
+    /// database: the connection's own, and that of every database a name in three parts points to. Why
+    /// SQL Server has to be asked is in <see cref="ClauseValidator.ReadAsRefusedFunction"/>.
+    /// </summary>
+    /// <exception cref="ToolInputException">A name is read as a refused function.</exception>
+    private void RefuseNamesReadAsRefusedFunctions(SqlConnection conn, params (string Parameter, ClauseNames Names)[] clauses)
+    {
+        var names = clauses.SelectMany(c => c.Names.Names).Distinct(StringComparer.Ordinal).ToList();
+        if (names.Count == 0) return;
+
+        var catalogs = clauses.SelectMany(c => c.Names.Databases)
+            .Distinct(StringComparer.Ordinal)
+            .Select(database => $"[{database.Replace("]", "]]")}].sys.all_objects")
+            .Prepend("sys.all_objects")
+            .ToList();
+        var refused = string.Join(", ", ClauseValidator.RefusedFunctionNames.Select(name => $"N'{name}'"));
+
+        foreach (var chunk in names.Chunk(NamesPerCheck))
+        {
+            var values = string.Join(", ", chunk.Select((_, i) => $"({i}, @n{i})"));
+
+            // One query per catalog, as a name compares under its own database's collation. The
+            // parameters take the collation of the column they are compared with. The sys schema has
+            // id 4 in every database.
+            var sql = string.Concat(catalogs.Select(catalog => $"""
+                SELECT TOP (1) i.ordinal, o.name
+                FROM (VALUES {values}) AS i(ordinal, name)
+                JOIN {catalog} AS o ON o.name = i.name
+                WHERE o.schema_id = 4 AND o.name IN ({refused});
+
+                """));
+
+            using var cmd = CreateCommand(conn, sql);
+            for (var i = 0; i < chunk.Length; i++)
+                cmd.Parameters.Add(new SqlParameter($"@n{i}", SqlDbType.NVarChar, -1) { Value = chunk[i] });
+
+            using var reader = cmd.ExecuteReader();
+            do
+            {
+                if (!reader.Read()) continue;
+
+                var name = chunk[reader.GetInt32(0)];
+                var parameter = clauses.First(c => c.Names.Names.Contains(name)).Parameter;
+                throw ClauseValidator.ReadAsRefusedFunction(parameter, name, reader.GetString(1));
+            } while (reader.NextResult());
+        }
     }
 
     private static List<string> ParseIdentifierList(string? list, string parameterName = "identifier")

@@ -838,9 +838,11 @@ server version.
   ([ScriptDom](https://github.com/microsoft/SqlScriptDOM)) must read `where` as one boolean
   expression and `order_by` as one ORDER BY list, and the assembled command as a single SELECT.
   Functions and subqueries are accepted; a second statement, a `;`, a comment, `OPENROWSET`,
-  `OPENDATASOURCE`, `OPENQUERY` and `NEXT VALUE FOR` are refused, and so is a clause longer than
-  16,384 characters. Up to 2.3.5 neither clause was checked: either could close the clause it went
-  into and append a statement of its own, which SQL Server ran whenever the login was allowed to.
+  `OPENDATASOURCE`, `OPENQUERY`, a name in four parts (`server.database.schema.object`, which SQL
+  Server reads through a linked server, as whatever login that server maps to) and
+  `NEXT VALUE FOR` are refused, and so is a clause longer than 16,384 characters. Up to 2.3.5
+  neither clause was checked: either could close the clause it went into and append a statement of
+  its own, which SQL Server ran whenever the login was allowed to.
 - The system functions that open a file or a URL at a path they are given are refused as well:
   `sys.dm_os_file_exists`, `sys.dm_os_enumerate_filesystem`, `sys.fn_xe_file_target_read_file`,
   `sys.fn_get_audit_file` and `sys.fn_get_audit_file_v2`, `sys.fn_trace_gettable`,
@@ -852,6 +854,11 @@ server version.
   that [Recommended permissions](#recommended-permissions) suggests. So is
   `sys.dm_exec_describe_first_result_set`, which compiles a query text handed to it in a string,
   out of the parser's reach.
+- These functions are refused under any spelling SQL Server reads as theirs. SQL Server compares
+  names under the database's collation, which can ignore spaces at the end of a name, invisible
+  characters and emoji, and read full-width letters, and accented ones where the collation ignores
+  accents, as plain letters. So, before it runs the command, `query_table` asks SQL Server, through
+  `sys.all_objects`, whether it reads any name in `where` or `order_by` as one of them.
 - The parser checks the shape of the command, not what the login may do: what a query can read,
   and what the functions it calls do, is still up to the login's permissions. Keep the login
   read-only; `check_permissions` reports `write_access`.
