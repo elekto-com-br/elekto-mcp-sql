@@ -144,20 +144,42 @@ public sealed partial class SchemaReader
         return JsonSerializer.Serialize(row);
     }
 
+    /// <summary>
+    /// Joined after a <c>sys.tables t</c>: each table's rows (<c>r.row_count</c>) and reserved pages, split
+    /// into the heap or clustered index with its LOB and row-overflow pages (<c>pg.data_pages</c>) and its
+    /// nonclustered indexes (<c>pg.index_pages</c>).
+    /// </summary>
+    /// <remarks>
+    /// Rows are counted on the heap or clustered index alone, since every nonclustered index holds them
+    /// again, and apart from the pages: joined to its allocation units, a partition repeats its row count
+    /// once per unit, two for a table with a LOB column. No allocation unit type marks index pages; the
+    /// index_id of the partition is what tells an index from the data. Dropped units (type 0), which SQL
+    /// Server frees in the background, are left out.
+    /// </remarks>
+    private const string TableRowsAndPages = """
+        OUTER APPLY (SELECT SUM(p.rows) AS row_count
+                     FROM sys.partitions p
+                     WHERE p.object_id = t.object_id AND p.index_id IN (0, 1)) r
+        OUTER APPLY (SELECT SUM(CASE WHEN p.index_id IN (0, 1) THEN au.total_pages ELSE 0 END) AS data_pages,
+                            SUM(CASE WHEN p.index_id > 1 THEN au.total_pages ELSE 0 END) AS index_pages
+                     FROM sys.partitions p
+                     JOIN sys.allocation_units au
+                       ON au.container_id = CASE au.type WHEN 2 THEN p.partition_id ELSE p.hobt_id END
+                     WHERE p.object_id = t.object_id AND au.type IN (1, 2, 3)) pg
+        """;
+
     public string GetSchemaSummary(string? schema)
     {
         using var conn = OpenConnection();
-        using var cmd = CreateCommand(conn, """
+        using var cmd = CreateCommand(conn, $"""
             WITH table_stats AS (
                 SELECT
                     t.schema_id,
-                    SUM(COALESCE(p.rows, 0)) AS row_count_approx,
-                    SUM(CASE WHEN au.type_desc IN ('IN_ROW_DATA','LOB_DATA','ROW_OVERFLOW_DATA') THEN au.total_pages ELSE 0 END) AS data_pages,
-                    SUM(CASE WHEN au.type_desc = 'INDEX_PAGE' THEN au.total_pages ELSE 0 END) AS index_pages
+                    SUM(COALESCE(r.row_count, 0)) AS row_count_approx,
+                    SUM(COALESCE(pg.data_pages, 0)) AS data_pages,
+                    SUM(COALESCE(pg.index_pages, 0)) AS index_pages
                 FROM sys.tables t
-                LEFT JOIN sys.indexes i ON i.object_id = t.object_id
-                LEFT JOIN sys.partitions p ON p.object_id = i.object_id AND p.index_id = i.index_id
-                LEFT JOIN sys.allocation_units au ON au.container_id = p.partition_id
+                {TableRowsAndPages}
                 GROUP BY t.schema_id
             )
             SELECT
@@ -289,22 +311,20 @@ public sealed partial class SchemaReader
     public string ListTables(string? schema, string? namePattern = null)
     {
         using var conn = OpenConnection();
-        using var cmd = CreateCommand(conn, """
+        using var cmd = CreateCommand(conn, $"""
             SELECT
                 s.name AS schema_name,
                 t.name AS table_name,
-                SUM(CASE WHEN p.index_id IN (0,1) THEN p.rows ELSE 0 END) AS row_count_approx,
+                COALESCE(r.row_count, 0) AS row_count_approx,
                 t.create_date,
                 t.modify_date,
-                CAST(SUM(CASE WHEN au.type_desc IN ('IN_ROW_DATA','LOB_DATA','ROW_OVERFLOW_DATA') THEN au.total_pages ELSE 0 END) * 8.0 / 1024 AS DECIMAL(18,2)) AS data_mb,
-                CAST(SUM(CASE WHEN au.type_desc = 'INDEX_PAGE' THEN au.total_pages ELSE 0 END) * 8.0 / 1024 AS DECIMAL(18,2)) AS index_mb
+                CAST(COALESCE(pg.data_pages, 0) * 8.0 / 1024 AS DECIMAL(18,2)) AS data_mb,
+                CAST(COALESCE(pg.index_pages, 0) * 8.0 / 1024 AS DECIMAL(18,2)) AS index_mb
             FROM sys.tables t
             JOIN sys.schemas s ON t.schema_id = s.schema_id
-            LEFT JOIN sys.partitions p ON p.object_id = t.object_id
-            LEFT JOIN sys.allocation_units au ON au.container_id = p.partition_id
+            {TableRowsAndPages}
             WHERE (@schema IS NULL OR s.name = @schema)
               AND (@namePattern IS NULL OR t.name LIKE @namePattern)
-            GROUP BY s.name, t.name, t.create_date, t.modify_date
             ORDER BY s.name, t.name;
             """);
         cmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
@@ -487,6 +507,8 @@ public sealed partial class SchemaReader
             JOIN sys.objects o        ON i.object_id = o.object_id
             JOIN sys.schemas s        ON o.schema_id = s.schema_id
             WHERE i.type > 0
+              -- A hypothetical index holds no data and no query uses it; get_index_health lists them.
+              AND i.is_hypothetical = 0
               AND o.name = @table
               AND (@schema IS NULL OR s.name = @schema)
             GROUP BY i.name, i.type_desc, i.is_unique, i.filter_definition
@@ -1019,6 +1041,12 @@ public sealed partial class SchemaReader
         });
     }
 
+    private const string HypotheticalIndexesNote =
+        "hypothetical_indexes lists indexes the Database Engine Tuning Advisor creates to weigh an index "
+        + "without building it: they hold statistics but no data, no query uses them, and one still here is "
+        + "usually left over from a tuning session. They are left out of duplicate_indexes and "
+        + "unused_indexes; DROP INDEX removes one.";
+
     public string GetIndexHealth(string? schema)
     {
         using var conn = OpenConnection();
@@ -1039,6 +1067,7 @@ public sealed partial class SchemaReader
                 JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
                 JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
                 WHERE i.type > 0
+                  AND i.is_hypothetical = 0
                   AND i.is_primary_key = 0
                   AND i.is_unique_constraint = 0
                   AND (@schema IS NULL OR s.name = @schema)
@@ -1063,6 +1092,29 @@ public sealed partial class SchemaReader
         duplicateCmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
         var duplicateIndexes = QueryToJson(duplicateCmd);
 
+        // Read from the catalog, like the duplicates, so no server permission is needed.
+        using var hypotheticalCmd = CreateCommand(conn, """
+            SELECT
+                s.name AS schema_name,
+                t.name AS table_name,
+                i.name AS index_name,
+                STRING_AGG(CASE WHEN ic.is_included_column = 0 THEN c.name END, ',')
+                    WITHIN GROUP (ORDER BY ic.key_ordinal, ic.index_column_id) AS key_cols,
+                STRING_AGG(CASE WHEN ic.is_included_column = 1 THEN c.name END, ',')
+                    WITHIN GROUP (ORDER BY ic.key_ordinal, ic.index_column_id) AS include_cols
+            FROM sys.tables t
+            JOIN sys.schemas s ON s.schema_id = t.schema_id
+            JOIN sys.indexes i ON i.object_id = t.object_id
+            LEFT JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+            LEFT JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+            WHERE i.is_hypothetical = 1
+              AND (@schema IS NULL OR s.name = @schema)
+            GROUP BY s.name, t.name, i.name, i.index_id
+            ORDER BY s.name, t.name, i.name;
+            """);
+        hypotheticalCmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
+        var hypotheticalIndexes = QueryToRows(hypotheticalCmd);
+
         using var unusedCmd = CreateCommand(conn, """
             SELECT
                 s.name AS schema_name,
@@ -1080,6 +1132,7 @@ public sealed partial class SchemaReader
              AND us.object_id = i.object_id
              AND us.index_id = i.index_id
             WHERE i.type > 0
+              AND i.is_hypothetical = 0
               AND i.is_primary_key = 0
               AND i.is_unique_constraint = 0
               AND (@schema IS NULL OR s.name = @schema)
@@ -1115,13 +1168,17 @@ public sealed partial class SchemaReader
         var visibility = Visibility([unavailable.Count == 0 ? null : NoServerStateNote]);
         if (unavailable.Count > 0) visibility["unavailable"] = unavailable;
 
-        return JsonSerializer.Serialize(new
+        var result = new Dictionary<string, object?>
         {
-            duplicate_indexes = JsonDocument.Parse(duplicateIndexes).RootElement,
-            unused_indexes = unusedIndexes,
-            missing_index_suggestions = missingIndexes,
-            visibility
-        });
+            ["duplicate_indexes"] = JsonDocument.Parse(duplicateIndexes).RootElement,
+            ["unused_indexes"] = unusedIndexes,
+            ["missing_index_suggestions"] = missingIndexes,
+            ["hypothetical_indexes"] = hypotheticalIndexes
+        };
+        if (hypotheticalIndexes.Count > 0) result["notes"] = new[] { HypotheticalIndexesNote };
+        result["visibility"] = visibility;
+
+        return JsonSerializer.Serialize(result);
     }
 
     /// <summary>

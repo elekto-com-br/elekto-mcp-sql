@@ -73,7 +73,7 @@ with no warranties of any kind.
 | `get_dependency_graph`     | Object dependency edges (FK + SQL dependencies)              |
 | `get_table_usage`          | References to a table across FKs and SQL modules             |
 | `get_data_profile`         | Column profile (null ratio, distinct count, min/max, top values) |
-| `get_index_health`         | Duplicate/unused index diagnostics + missing-index suggestions |
+| `get_index_health`         | Duplicate/unused index diagnostics + missing-index suggestions + leftover hypothetical indexes |
 | `compare_schemas`          | Compares table/column structure between two configured databases |
 | `generate_dependency_dot`  | Graphviz DOT dependency graph with node metadata (`node_kind`) |
 | `query_table`              | SELECT from a table or view with filtering, grouping, secure aggregates, sorting, sampling and pagination |
