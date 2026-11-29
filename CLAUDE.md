@@ -27,7 +27,8 @@ LF everywhere (`.gitattributes`: `* text=auto eol=lf`). Never introduce CRLF.
   content; `ServerInstructions` is what clients show the model on connecting.
 - `src/Data/`: `SchemaReader` holds all SQL; every query is read-only. `ClauseValidator` parses
   `query_table`'s free-text `where` and `order_by` with ScriptDom before anything is sent, and the
-  assembled command as one SELECT; any new free-text SQL must go through it.
+  assembled command as one SELECT; any new free-text SQL must go through it, and through the check
+  that asks SQL Server, on the connection, whether it reads any name in it as a refused function.
 - `src/.mcp/server.json`: MCP manifest packed into the NuGet package; `$version$` is replaced at
   pack time, so it needs no edit for a release.
 

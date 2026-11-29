@@ -28,14 +28,22 @@ namespace Elekto.Mcp.Sql.Data;
 /// Server will, so a ';' inside a string stays in the string and a subquery stays an expression.
 /// </para>
 /// <para>
-/// Besides whatever does not parse as the clause it stands for, four things are refused: comments,
+/// Besides whatever does not parse as the clause it stands for, five things are refused: comments,
 /// which no condition needs and which are the means to hide the rest of a command; OPENROWSET,
 /// OPENDATASOURCE and OPENQUERY, which reach past the connection query_table was given, to run a
-/// query text on a server (this one included) or to read a file on it; the system functions in
-/// <see cref="RefusedFunctions"/>, which do the same through a path or a query text they are handed;
-/// and NEXT VALUE FOR, which advances a sequence. Calls to other functions are accepted: SQL Server
-/// does not let a user-defined function modify the database, and reading through the database's own
-/// functions is part of reading it.
+/// query text on a server (this one included) or to read a file on it; names in four parts, which
+/// reach another server through a linked server and read there as whatever login it maps to; the
+/// system functions in <see cref="RefusedFunctions"/>, which reach out through a path or a query
+/// text they are handed; and NEXT VALUE FOR, which advances a sequence. Calls to other functions are
+/// accepted: SQL Server does not let a user-defined function modify the database, and reading
+/// through the database's own functions is part of reading it.
+/// </para>
+/// <para>
+/// The refused functions are matched here by name as written, case aside. SQL Server reads a name
+/// more loosely than that, under the collation of the database (see
+/// <see cref="ReadAsRefusedFunction"/>), so a clause that passes here also goes through a check only
+/// SQL Server can make, on the connection, before the command is sent: <see cref="ClauseNames"/>
+/// carries what that check needs.
 /// </para>
 /// <para>
 /// The whole command is parsed once more before it is sent, and must be exactly one SELECT. When
@@ -91,7 +99,8 @@ internal static class ClauseValidator
     /// Matched on every identifier in the clause, whatever its schema or database: each way of calling
     /// one of these (<c>sys.x(...)</c>, <c>master.sys.x(...)</c>, <c>x(...)</c>, the legacy
     /// <c>::x(...)</c>, in FROM, in APPLY or as a scalar call) builds a different node, but every one
-    /// carries the name in an <see cref="Identifier"/>.
+    /// carries the name in an <see cref="Identifier"/>. Here the match is on the name as written, case
+    /// aside; <see cref="ReadAsRefusedFunction"/> says how the other spellings are caught.
     /// </remarks>
     private static readonly FrozenDictionary<string, string> RefusedFunctions = new Dictionary<string, string>
     {
@@ -112,21 +121,73 @@ internal static class ClauseValidator
     private const string PathReader = "reads a file or a URL at a path it is handed, and a path can point to another machine";
     private const string QueryText = "compiles a query text handed to it in a string, where nothing checks it";
 
-    /// <summary>Refuses a <c>where</c> that is not exactly one boolean expression that only reads.</summary>
+    /// <summary>The names of the refused system functions, all in the sys schema, as SQL Server spells them.</summary>
+    public static IEnumerable<string> RefusedFunctionNames => RefusedFunctions.Keys;
+
+    /// <summary>
+    /// Refuses a <c>where</c> that is not exactly one boolean expression that only reads, and returns
+    /// the names it holds.
+    /// </summary>
     /// <exception cref="ToolInputException">The text is anything else, or too long.</exception>
-    public static void RequireBooleanExpression(string where)
+    public static ClauseNames RequireBooleanExpression(string where)
     {
         RequireLength(where, "where", WhereExample);
-        OnLargeStack(() => CheckBooleanExpression(where));
+        return OnLargeStack(() => CheckBooleanExpression(where));
     }
 
-    /// <summary>Refuses an <c>order_by</c> that is not exactly one ORDER BY list that only reads.</summary>
+    /// <summary>
+    /// Refuses an <c>order_by</c> that is not exactly one ORDER BY list that only reads, and returns
+    /// the names it holds.
+    /// </summary>
     /// <exception cref="ToolInputException">The text is anything else, or too long.</exception>
-    public static void RequireOrderByList(string orderBy)
+    public static ClauseNames RequireOrderByList(string orderBy)
     {
         RequireLength(orderBy, "order_by", OrderByExample);
-        OnLargeStack(() => CheckOrderByList(orderBy));
+        return OnLargeStack(() => CheckOrderByList(orderBy));
     }
+
+    /// <summary>
+    /// The refusal for a name that SQL Server reads as one of <see cref="RefusedFunctions"/>, found by
+    /// asking SQL Server how it reads the names a clause holds.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// SQL Server matches a name under the collation of the database it looks in, which ignores more
+    /// than letter case. On SQL Server 2025, in a database with SQL_Latin1_General_CP1_CI_AS,
+    /// sys.[dm_os_file_exists] was still found with spaces, an emoji, a tag character or a code point
+    /// Unicode has not assigned after it; with a zero-width joiner or U+FEFF inside it; in full-width
+    /// letters; and with the ligature U+FB01 for "fi". Where the collation ignores accents, an accented
+    /// letter stands for the plain one too. Across the accent-insensitive collations, over a thousand
+    /// characters compare equal to an ASCII letter or digit, many of them with no Unicode decomposition
+    /// that would say so (letters with a stroke, small capitals, the digits of other scripts, dice
+    /// faces), and some collations hold even ASCII letters equal (v and w in Finnish_Swedish_100).
+    /// </para>
+    /// <para>
+    /// No table kept here could follow that across every collation and version, so the server is
+    /// asked: each name in the clause is compared with the refused names in sys.all_objects, whose
+    /// names compare under the collation of their database. A name of an object in the sys schema
+    /// resolved only when it compared equal under the database's collation, in every case measured, so
+    /// that comparison finds whatever SQL Server would call; it also finds a few names SQL Server would
+    /// not (in Finnish_Swedish_100, fn_get_audit_file_w2 compares equal to fn_get_audit_file_v2, yet
+    /// does not resolve), which costs nothing but a refusal no real clause meets.
+    /// </para>
+    /// </remarks>
+    public static ToolInputException ReadAsRefusedFunction(string parameter, string name, string function) =>
+        new($"'{parameter}' names {Visible(name)}, which SQL Server reads as sys.{function}, a function that "
+            + $"{RefusedFunctions[function]}.",
+            "SQL Server compares names under the database's collation, which can ignore characters such as "
+            + "spaces at the end, invisible characters and emoji, and read others as plain letters, such as "
+            + "full-width ones. query_table asks SQL Server how it reads every name in 'where' and 'order_by' "
+            + "before running the command, and does not accept, under any spelling, the system functions that "
+            + "open a path or compile a query text of their own. To see an object's columns, use "
+            + "get_table_schema.",
+            new Dictionary<string, string> { [parameter] = parameter == "order_by" ? OrderByExample : WhereExample });
+
+    /// <summary>A name with every character outside printable ASCII written as its code point, so that none is invisible.</summary>
+    private static string Visible(string name) =>
+        string.Concat(name.EnumerateRunes().Select(r => r.Value is > 0x20 and < 0x7F
+            ? r.ToString()
+            : string.Create(CultureInfo.InvariantCulture, $"<U+{r.Value:X4}>")));
 
     /// <summary>
     /// Refuses to send a command that is not exactly one SELECT. The last check before query_table
@@ -135,7 +196,7 @@ internal static class ClauseValidator
     /// <exception cref="ToolInputException">The command is anything else.</exception>
     public static void RequireSingleSelect(string sql) => OnLargeStack(() => CheckSingleSelect(sql));
 
-    private static void CheckBooleanExpression(string where)
+    private static ClauseNames CheckBooleanExpression(string where)
     {
         var parser = NewParser();
         RefuseTokens(parser.GetTokenStream(new StringReader(where), out _), "where", WhereExample);
@@ -147,10 +208,10 @@ internal static class ClauseValidator
                 WhereHint,
                 new { where = WhereExample });
 
-        RefuseReach(expression, "where", WhereExample);
+        return RefuseReach(expression, "where", WhereExample);
     }
 
-    private static void CheckOrderByList(string orderBy)
+    private static ClauseNames CheckOrderByList(string orderBy)
     {
         var parser = NewParser();
         RefuseTokens(parser.GetTokenStream(new StringReader(orderBy), out _), "order_by", OrderByExample);
@@ -180,7 +241,7 @@ internal static class ClauseValidator
                 + "OPTION or FOR clause.",
                 new { order_by = OrderByExample });
 
-        RefuseReach(clause, "order_by", OrderByExample);
+        return RefuseReach(clause, "order_by", OrderByExample);
     }
 
     private static void CheckSingleSelect(string sql)
@@ -213,18 +274,25 @@ internal static class ClauseValidator
             new Dictionary<string, string> { [parameter] = example });
     }
 
+    private static void OnLargeStack(Action check) => OnLargeStack(() =>
+    {
+        check();
+        return true;
+    });
+
     /// <summary>
-    /// Runs <paramref name="check"/> on a thread with <see cref="StackBytes"/> of stack, and rethrows
-    /// whatever it throws on the calling thread.
+    /// Runs <paramref name="check"/> on a thread with <see cref="StackBytes"/> of stack, returns what it
+    /// returns, and rethrows whatever it throws on the calling thread.
     /// </summary>
-    private static void OnLargeStack(Action check)
+    private static T OnLargeStack<T>(Func<T> check)
     {
         ExceptionDispatchInfo? failure = null;
+        T result = default!;
         var thread = new Thread(() =>
         {
             try
             {
-                check();
+                result = check();
             }
             catch (Exception ex)
             {
@@ -238,6 +306,7 @@ internal static class ClauseValidator
         thread.Start();
         thread.Join();
         failure?.Throw();
+        return result;
     }
 
     /// <summary>
@@ -293,12 +362,28 @@ internal static class ClauseValidator
             or TSqlTokenType.Semicolon or TSqlTokenType.ProcNameSemicolon
             or TSqlTokenType.OpenRowSet or TSqlTokenType.OpenDataSource or TSqlTokenType.OpenQuery);
 
-    private static void RefuseReach(TSqlFragment clause, string parameter, string example)
+    /// <summary>
+    /// Refuses a clause that writes or reaches past the connection, and returns the names it holds
+    /// when it does neither.
+    /// </summary>
+    private static ClauseNames RefuseReach(TSqlFragment clause, string parameter, string example)
     {
-        switch (FindReach(clause))
+        var finder = new ReachFinder();
+        clause.Accept(finder);
+
+        switch (finder.Found)
         {
             case null:
-                return;
+                return new ClauseNames(finder.Names, finder.Databases);
+            case SchemaObjectName remote:
+                throw new ToolInputException(
+                    $"'{parameter}' names {Bracketed(remote)}, which SQL Server would read on another server, "
+                    + $"[{remote.ServerIdentifier.Value}], through a linked server.",
+                    "query_table reads only through the connection it was given, so a name in four parts "
+                    + "(server.database.schema.object) is not accepted, not even one that names this server: "
+                    + "SQL Server reads it through the linked server, as whatever login that server maps to. "
+                    + "Name the object in one to three parts, which reads it on the connected server.",
+                    new Dictionary<string, string> { [parameter] = example });
             case NextValueForExpression:
                 throw new ToolInputException(
                     $"'{parameter}' uses NEXT VALUE FOR, which advances a sequence.",
@@ -314,7 +399,13 @@ internal static class ClauseValidator
                     + "get_table_schema.",
                     new Dictionary<string, string> { [parameter] = example });
         }
+
+        throw new InvalidOperationException($"Unexpected {finder.Found.GetType().Name} found in '{parameter}'.");
     }
+
+    /// <summary>A multi-part name with every part in brackets, as T-SQL would quote it.</summary>
+    private static string Bracketed(SchemaObjectName name) =>
+        string.Join('.', name.Identifiers.Select(part => $"[{part?.Value?.Replace("]", "]]")}]"));
 
     /// <summary>
     /// The first part of <paramref name="fragment"/> that would change something or reach past the
@@ -328,19 +419,46 @@ internal static class ClauseValidator
     }
 
     /// <summary>
-    /// Finds, inside an expression, what writes or reaches past the connection. Statements that write
-    /// cannot appear in one, and SELECT ... INTO cannot either; NEXT VALUE FOR is what is left of
-    /// writing. Reaching out is a call to one of <see cref="RefusedFunctions"/>.
+    /// Finds, inside an expression, what writes or reaches past the connection, and collects the names
+    /// it holds. Statements that write cannot appear in one, and SELECT ... INTO cannot either; NEXT
+    /// VALUE FOR is what is left of writing. Reaching out is a name with a server part, or a call to one
+    /// of <see cref="RefusedFunctions"/>.
     /// </summary>
     private sealed class ReachFinder : TSqlFragmentVisitor
     {
         public TSqlFragment? Found { get; private set; }
 
+        /// <summary>Every identifier, as written once its quotes are removed.</summary>
+        public HashSet<string> Names { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>Every database a multi-part name points to.</summary>
+        public HashSet<string> Databases { get; } = new(StringComparer.Ordinal);
+
         public override void Visit(NextValueForExpression node) => Found ??= node;
+
+        public override void Visit(SchemaObjectName node)
+        {
+            if (node.ServerIdentifier is not null) Found ??= node;
+            else if (node.DatabaseIdentifier?.Value is { Length: > 0 } database) Databases.Add(database);
+        }
 
         public override void Visit(Identifier node)
         {
-            if (RefusedFunctions.ContainsKey(node.Value)) Found ??= node;
+            if (node.Value is not { } name) return;
+            Names.Add(name);
+            if (RefusedFunctions.ContainsKey(name)) Found ??= node;
         }
     }
+}
+
+/// <summary>
+/// The names a clause holds, for the check only SQL Server can make: whether it reads any of them as
+/// one of the system functions query_table refuses (see <see cref="ClauseValidator.ReadAsRefusedFunction"/>).
+/// </summary>
+/// <param name="Names">Every identifier in the clause, as written once its quotes are removed.</param>
+/// <param name="Databases">Every database a name in three parts points to, where SQL Server reads that name under that database's collation.</param>
+internal sealed record ClauseNames(IReadOnlySet<string> Names, IReadOnlySet<string> Databases)
+{
+    /// <summary>What a clause that was not given holds.</summary>
+    public static ClauseNames None { get; } = new(new HashSet<string>(), new HashSet<string>());
 }

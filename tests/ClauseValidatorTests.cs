@@ -45,6 +45,10 @@ public class ClauseValidatorTests
     [TestCase("EXISTS (SELECT 1 FROM dbo.Instrumento i CROSS APPLY sys.dm_os_enumerate_filesystem(i.Descricao, N'*') f)", TestName = "Where_Refuses_AFolderListedThroughApply")]
     [TestCase(@"sys.dm_os_file_exists(N'\\host\share\x') IS NULL", TestName = "Where_Refuses_AFileFunctionCalledAsAScalar")]
     [TestCase("EXISTS (SELECT 1 FROM sys.dm_exec_describe_first_result_set(N'SELECT 1', NULL, 0))", TestName = "Where_Refuses_DescribingAQueryText")]
+    [TestCase("InstrumentoId IN (SELECT Id FROM [PRODSRV].[master].[sys].[sql_logins])", TestName = "Where_Refuses_ATableOnALinkedServer")]
+    [TestCase("EXISTS (SELECT 1 FROM PRODSRV.financeiro.dbo.Posicao p WHERE p.InstrumentoId = Instrumento.InstrumentoId)", TestName = "Where_Refuses_ACorrelatedTableOnALinkedServer")]
+    [TestCase("EXISTS (SELECT 1 FROM PRODSRV...Posicao)", TestName = "Where_Refuses_ALinkedServerWithTheMiddlePartsLeftOut")]
+    [TestCase("EXISTS (SELECT 1 FROM dbo.Instrumento i CROSS APPLY (SELECT TOP 1 1 AS x FROM PRODSRV.db.dbo.T) t)", TestName = "Where_Refuses_ALinkedServerInsideApply")]
     public void Where_Refuses(string where)
     {
         var ex = Assert.Throws<ToolInputException>(() => ClauseValidator.RequireBooleanExpression(where));
@@ -76,8 +80,75 @@ public class ClauseValidatorTests
     [TestCase("EXISTS (SELECT 1 FROM sys.dm_os_volume_stats(DB_ID(), 1))", TestName = "Where_Accepts_ASystemFunctionThatTakesNoPath")]
     [TestCase("EXISTS (SELECT 1 FROM sys.dm_exec_describe_first_result_set_for_object(OBJECT_ID('dbo.Instrumento'), 0))", TestName = "Where_Accepts_DescribingAnObjectByItsId")]
     [TestCase("Descricao <> 'sys.dm_os_file_exists'", TestName = "Where_Accepts_ARefusedFunctionNameInsideAString")]
+    [TestCase("EXISTS (SELECT 1 FROM ElektoMcpTest.financeiro.Posicao p WHERE p.InstrumentoId = Instrumento.InstrumentoId)", TestName = "Where_Accepts_ATableInAnotherDatabaseOfThisServer")]
     public void Where_Accepts(string where) =>
         Assert.DoesNotThrow(() => ClauseValidator.RequireBooleanExpression(where));
+
+    [Test]
+    public void Where_LinkedServer_IsNamed()
+    {
+        var ex = Assert.Throws<ToolInputException>(() =>
+            ClauseValidator.RequireBooleanExpression("InstrumentoId IN (SELECT Id FROM PRODSRV.master.sys.sql_logins)"));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(ex!.Message, Is.EqualTo("'where' names [PRODSRV].[master].[sys].[sql_logins], which SQL Server "
+                                                + "would read on another server, [PRODSRV], through a linked server."));
+            Assert.That(ex.Hint, Does.Contain("one to three parts"));
+        });
+    }
+
+    /// <remarks>
+    /// What the parser cannot tell: SQL Server reads each of these as sys.dm_os_file_exists in a
+    /// database with SQL_Latin1_General_CP1_CI_AS, and only SQL Server knows how a collation reads a
+    /// name. So they pass here and are refused on the connection, before the command is sent (see
+    /// RestrictedLoginSchemaReaderTests), and what this check hands on must hold them as written.
+    /// </remarks>
+    [TestCase("dm_os_file_exists ", TestName = "Where_SpacesAfterARefusedName_AreLeftToSqlServer")]
+    [TestCase("\uff44\uff4d_os_file_exists", TestName = "Where_FullWidthLettersInARefusedName_AreLeftToSqlServer")]
+    [TestCase("dm_os_file_\u200dexists", TestName = "Where_AZeroWidthJoinerInARefusedName_IsLeftToSqlServer")]
+    [TestCase("dm_os_file_exists\U0001F600", TestName = "Where_AnEmojiAfterARefusedName_IsLeftToSqlServer")]
+    public void Where_LookAlikeOfARefusedName_IsHandedOnAsWritten(string name)
+    {
+        var names = ClauseValidator.RequireBooleanExpression($"EXISTS (SELECT 1 FROM master.sys.[{name}](N'C:/x'))");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(names.Names, Does.Contain(name));
+            Assert.That(names.Databases, Is.EquivalentTo(new[] { "master" }));
+        });
+    }
+
+    [Test]
+    public void Where_Names_AreEveryIdentifierAndTheDatabasesOfThreePartNames()
+    {
+        var names = ClauseValidator.RequireBooleanExpression(
+            "[Order] > 1 AND EXISTS (SELECT 1 FROM ElektoMcpTest.financeiro.Posicao p WHERE p.InstrumentoId = Instrumento.InstrumentoId)");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(names.Names, Is.EquivalentTo(new[]
+            {
+                "Order", "ElektoMcpTest", "financeiro", "Posicao", "p", "InstrumentoId", "Instrumento"
+            }));
+            Assert.That(names.Databases, Is.EquivalentTo(new[] { "ElektoMcpTest" }));
+        });
+    }
+
+    [Test]
+    public void ReadAsRefusedFunction_ShowsTheSpellingAndTheFunction()
+    {
+        var ex = ClauseValidator.ReadAsRefusedFunction("where", "\uff44\uff4d_os_file_exists ", "dm_os_file_exists");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(ex.Message, Is.EqualTo("'where' names <U+FF44><U+FF4D>_os_file_exists<U+0020>, which SQL Server reads "
+                                               + "as sys.dm_os_file_exists, a function that reads a file or a URL at a path it "
+                                               + "is handed, and a path can point to another machine."));
+            Assert.That(ex.Hint, Does.Contain("collation").And.Contain("get_table_schema"));
+            Assert.That(ex.Example, Is.Not.Null);
+        });
+    }
 
     /// <remarks>
     /// The list is spelled out here rather than read from the validator, so that dropping a name from
@@ -177,6 +248,7 @@ public class ClauseValidatorTests
     [TestCase("(SELECT TOP 1 x FROM OPENQUERY(Remote, 'DELETE FROM dbo.Instrumento'))", TestName = "OrderBy_Refuses_OpenQuery")]
     [TestCase("NEXT VALUE FOR dbo.Sequencia", TestName = "OrderBy_Refuses_NextValueFor")]
     [TestCase(@"(SELECT TOP 1 file_exists FROM sys.dm_os_file_exists(N'\\host\share\x'))", TestName = "OrderBy_Refuses_FileExistsOnAShare")]
+    [TestCase("(SELECT TOP 1 p.Quantidade FROM [PRODSRV].[financeiro].[dbo].[Posicao] p) DESC", TestName = "OrderBy_Refuses_ATableOnALinkedServer")]
     public void OrderBy_Refuses(string orderBy)
     {
         var ex = Assert.Throws<ToolInputException>(() => ClauseValidator.RequireOrderByList(orderBy));
@@ -237,6 +309,8 @@ public class ClauseValidatorTests
     [TestCase("SELECT 1 AS a;", TestName = "Command_Refuses_ASemicolon")]
     [TestCase(@"SELECT TOP (101) * FROM [dbo].[Instrumento] WHERE (EXISTS (SELECT 1 FROM sys.dm_os_file_exists(N'\\host\share\x')))",
         TestName = "Command_Refuses_FileExistsOnAShare")]
+    [TestCase("SELECT TOP (101) * FROM [dbo].[Instrumento] WHERE (InstrumentoId IN (SELECT Id FROM [PRODSRV].[db].[dbo].[T]))",
+        TestName = "Command_Refuses_ATableOnALinkedServer")]
     public void Command_Refuses(string sql)
     {
         var ex = Assert.Throws<ToolInputException>(() => ClauseValidator.RequireSingleSelect(sql));
@@ -255,10 +329,22 @@ public class ClauseValidatorTests
     [TestCase("1=1) DELETE FROM [dbo].[Instrumento] WHERE InstrumentoId = 2 --", null, TestName = "QueryTable_StackedWhere_IsRefusedBeforeConnecting")]
     [TestCase(null, "InstrumentoId DELETE FROM [dbo].[Instrumento] --", TestName = "QueryTable_StackedOrderBy_IsRefusedBeforeConnecting")]
     [TestCase(@"EXISTS (SELECT 1 FROM sys.dm_os_file_exists(N'\\host\share\x'))", null, TestName = "QueryTable_FileFunctionInWhere_IsRefusedBeforeConnecting")]
+    [TestCase("InstrumentoId IN (SELECT Id FROM PRODSRV.master.sys.sql_logins)", null, TestName = "QueryTable_LinkedServerInWhere_IsRefusedBeforeConnecting")]
+    [TestCase(null, "(SELECT TOP 1 Id FROM PRODSRV.db.dbo.T)", TestName = "QueryTable_LinkedServerInOrderBy_IsRefusedBeforeConnecting")]
     public void QueryTable_RefusedClause_IsRefusedBeforeConnecting(string? where, string? orderBy) =>
         Assert.Throws<ToolInputException>(() => Unreachable().QueryTable(
             "Instrumento", "dbo", columns: null, where: where, orderBy: orderBy,
             top: 10, skip: 0, maxRows: 100));
+
+    /// <remarks>
+    /// A name SQL Server reads as a refused function only under the database's collation needs the
+    /// connection to be refused, so it gets as far as connecting, which this reader cannot do.
+    /// </remarks>
+    [Test]
+    public void QueryTable_LookAlikeOfARefusedName_GoesOnToAskSqlServer() =>
+        Assert.Throws<ConnectionFailedException>(() => Unreachable().QueryTable(
+            "Instrumento", "dbo", columns: null, where: "EXISTS (SELECT 1 FROM sys.[dm_os_file_exists ](N'C:/x'))",
+            orderBy: null, top: 10, skip: 0, maxRows: 100));
 
     /// <remarks>
     /// The other side of the refusals: commands query_table assembles from well-formed parameters pass

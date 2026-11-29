@@ -284,8 +284,8 @@ public sealed class SqlTools
                      "Reserved words need no quoting or brackets.")]
         string columns = "",
         [Description("WHERE clause without the WHERE keyword: one boolean expression, which may call " +
-                     "functions and hold subqueries. Comments, ';', a second statement and system functions " +
-                     "that read server files are refused. " +
+                     "functions and hold subqueries. Comments, ';', a second statement, tables on a linked " +
+                     "server and system functions that read server files are refused. " +
                      "Example: \"Source = 'BDS' AND ReferenceDate >= '2026-01-01'\"")]
         string where = "",
         [Description("ORDER BY list without the ORDER BY keywords: columns or expressions separated by " +

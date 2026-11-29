@@ -424,4 +424,100 @@ public class RestrictedLoginSchemaReaderTests
     }
 
     #endregion
+
+    #region Names SQL Server reads as a refused function
+
+    /// <summary>
+    /// Spellings the parser takes for other names, which SQL Server reads as sys.dm_os_file_exists in a
+    /// database with SQL_Latin1_General_CP1_CI_AS. Each is called on a local path, so that a command
+    /// that got through would only answer with rows, and the test would see them.
+    /// </summary>
+    private static IEnumerable<TestCaseData> LookAlikes() =>
+    [
+        new TestCaseData("dm_os_file_exists ").SetArgDisplayNames("spaces after the name"),
+        new TestCaseData("\uff44\uff4d_os_file_exists").SetArgDisplayNames("full-width letters"),
+        new TestCaseData("dm\uff3fos_file_exists").SetArgDisplayNames("a full-width low line"),
+        new TestCaseData("dm_os_file_\u200dexists").SetArgDisplayNames("a zero-width joiner"),
+        new TestCaseData("dm_os_\ufefffile_exists").SetArgDisplayNames("U+FEFF"),
+        new TestCaseData("dm_os_file_exists\U0001F600").SetArgDisplayNames("an emoji after the name"),
+        new TestCaseData("dm_os_\ufb01le_exists").SetArgDisplayNames("the ligature fi"),
+    ];
+
+    [TestCaseSource(nameof(LookAlikes))]
+    public void Owner_QueryTable_RefusesANameSqlServerReadsAsAFileFunction(string name) =>
+        AssertReadAsFileFunction(Owner, name);
+
+    /// <remarks>
+    /// The least the narrow login can do is read one table. The check reads sys.all_objects, whose rows
+    /// for system functions every login sees; if it saw none, the command would run and answer.
+    /// </remarks>
+    [TestCaseSource(nameof(LookAlikes))]
+    public void Narrow_QueryTable_RefusesANameSqlServerReadsAsAFileFunction(string name) =>
+        AssertReadAsFileFunction(Narrow, name);
+
+    [Test]
+    public void Owner_QueryTable_RefusesANameSqlServerReadsAsAFileFunction_InOrderBy()
+    {
+        var ex = Assert.Throws<ToolInputException>(() => Owner.QueryTable(
+            "Instrumento", schema: "dbo", columns: null, where: null,
+            orderBy: "(SELECT TOP 1 file_exists FROM sys.[dm_os_file_exists ](N'C:/x'))",
+            top: 10, skip: 0, maxRows: 100));
+
+        Assert.That(ex!.Message, Does.StartWith("'order_by' names dm_os_file_exists<U+0020>, which SQL Server reads as "
+                                                + "sys.dm_os_file_exists"));
+    }
+
+    /// <summary>A name in three parts is read under its own database's collation, so that catalog is asked too.</summary>
+    [Test]
+    public void Owner_QueryTable_RefusesANameSqlServerReadsAsAFileFunction_InAThreePartName()
+    {
+        var ex = Assert.Throws<ToolInputException>(() => Owner.QueryTable(
+            "Instrumento", schema: "dbo", columns: null,
+            where: $"EXISTS (SELECT 1 FROM [{TestDatabase.DatabaseName}].sys.[dm_os_file_exists ](N'C:/x'))",
+            orderBy: null, top: 10, skip: 0, maxRows: 100));
+
+        Assert.That(ex!.Message, Does.StartWith("'where' names dm_os_file_exists<U+0020>"));
+    }
+
+    /// <summary>The check on names needs nothing more than reading a table does.</summary>
+    [Test]
+    public void Narrow_QueryTable_WithAWhereAndAnOrderBy_StillReads()
+    {
+        var result = Parse(Narrow.QueryTable(
+            "Instrumento", schema: "dbo", columns: "Codigo", where: "Codigo IS NOT NULL", orderBy: "Codigo DESC",
+            top: 10, skip: 0, maxRows: 100));
+
+        Assert.That(result.GetProperty("row_count").GetInt32(), Is.GreaterThan(0));
+    }
+
+    private static void AssertReadAsFileFunction(SchemaReader reader, string name)
+    {
+        RequireTheDefaultCollation();
+
+        var ex = Assert.Throws<ToolInputException>(() => reader.QueryTable(
+            "Instrumento", schema: "dbo", columns: null,
+            where: $"EXISTS (SELECT 1 FROM sys.[{name}](N'C:/x'))",
+            orderBy: null, top: 10, skip: 0, maxRows: 100));
+
+        Assert.That(ex!.Message, Does.StartWith("'where' names ")
+            .And.Contain(", which SQL Server reads as sys.dm_os_file_exists, a function that reads a file"));
+    }
+
+    /// <summary>
+    /// The look-alikes are those of the collation the test servers create the database with (the
+    /// default of LocalDB and of the SQL Server container). Under another, SQL Server may read some of
+    /// them as other names, and then there is nothing to refuse.
+    /// </summary>
+    private static void RequireTheDefaultCollation()
+    {
+        using var conn = new SqlConnection(_db.ConnectionString);
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT CONVERT(sysname, DATABASEPROPERTYEX(DB_NAME(), 'Collation'));";
+        var collation = (string)cmd.ExecuteScalar();
+        Assume.That(collation, Is.EqualTo("SQL_Latin1_General_CP1_CI_AS"),
+            "The look-alikes in these tests are those of SQL_Latin1_General_CP1_CI_AS.");
+    }
+
+    #endregion
 }
