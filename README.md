@@ -192,6 +192,42 @@ The tool also moves to the MCP C# SDK 2.4.0 (it was 2.2.0), and to `Microsoft.Ex
 and `System.Security.Cryptography.Pkcs` 10.0.15. All of it stays on the .NET 10 line, so the tool
 still needs only the .NET 10 runtime.
 
+## What changed in 2.3.6
+
+A security fix for `query_table`, which every earlier version needs
+([GHSA-g9cv-w79w-2hjh](https://github.com/elekto-com-br/elekto-mcp-sql/security/advisories/GHSA-g9cv-w79w-2hjh)).
+Its `where` and `order_by` went into the SELECT as written, so either could close the clause it
+went into and append a statement of its own, which SQL Server ran with whatever the login was
+allowed to do: on a login that can write, an agent, or a prompt injected into what it reads, could
+change or delete data through a server that promises only to read. Update the global tool with
+`dotnet tool update -g Elekto.Mcp.Sql`; a `dnx` configuration that names no version picks up 2.3.6
+by itself. Until then, only the login keeps the server read-only, so check that `check_permissions`
+reports no `write_access`.
+
+No tool or parameter changes shape, but `query_table` now refuses some clauses it used to send.
+Before anything goes to SQL Server, Microsoft's T-SQL parser
+([ScriptDom](https://github.com/microsoft/SqlScriptDOM)) must read `where` as one boolean
+expression and `order_by` as one ORDER BY list, and the assembled command as a single SELECT.
+Functions and subqueries are still accepted. These are refused, and a call that only read could
+have used some of them:
+
+- a comment or a `;`, even at the end;
+- `OPENROWSET`, `OPENDATASOURCE`, `OPENQUERY` and a name in four parts
+  (`server.database.schema.object`), which reach past the connection the tool was given, to another
+  server or to a file;
+- `NEXT VALUE FOR`, which advances a sequence;
+- the system functions that open a file or a URL at a path they are handed, such as
+  `sys.dm_os_file_exists` and `sys.fn_xe_file_target_read_file` (the full list is under
+  [Limits and Security](#limits-and-security)), under any spelling SQL Server reads as theirs, and
+  `sys.dm_exec_describe_first_result_set`, which compiles a query text handed to it in a string. On
+  a path such as `\\host\share`, SQL Server signs in to that host as its service account, and
+  `sys.dm_os_file_exists` did so for a login with no server permission at all;
+- a clause longer than 16,384 characters.
+
+A call with a `where` or an `order_by` makes one more round trip, in which SQL Server is asked how
+it reads the names in them. The parser ships with the tool, so the package grows from about 4.8 MB
+to 7 MB. The tool also moves to `Microsoft.Data.SqlClient` 7.1.2 (it was 7.1.1).
+
 ## Reading the Results
 
 Three things about the shape of what comes back are worth knowing before you rely on it.
@@ -841,8 +877,10 @@ server version.
   `OPENDATASOURCE`, `OPENQUERY`, a name in four parts (`server.database.schema.object`, which SQL
   Server reads through a linked server, as whatever login that server maps to) and
   `NEXT VALUE FOR` are refused, and so is a clause longer than 16,384 characters. Up to 2.3.5
-  neither clause was checked: either could close the clause it went into and append a statement of
-  its own, which SQL Server ran whenever the login was allowed to.
+  neither clause was checked
+  ([GHSA-g9cv-w79w-2hjh](https://github.com/elekto-com-br/elekto-mcp-sql/security/advisories/GHSA-g9cv-w79w-2hjh)):
+  either could close the clause it went into and append a statement of its own, which SQL Server
+  ran whenever the login was allowed to.
 - The system functions that open a file or a URL at a path they are given are refused as well:
   `sys.dm_os_file_exists`, `sys.dm_os_enumerate_filesystem`, `sys.fn_xe_file_target_read_file`,
   `sys.fn_get_audit_file` and `sys.fn_get_audit_file_v2`, `sys.fn_trace_gettable`,
