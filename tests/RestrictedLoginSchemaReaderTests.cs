@@ -5,6 +5,7 @@
 using System.Text.Json;
 using Elekto.Mcp.Sql.Data;
 using Elekto.Mcp.Sql.Tests.Infrastructure;
+using Microsoft.Data.SqlClient;
 
 namespace Elekto.Mcp.Sql.Tests;
 
@@ -359,6 +360,67 @@ public class RestrictedLoginSchemaReaderTests
             .Single(g => g.GetProperty("permission").GetString() == "INSERT");
         Assert.That(insert.GetProperty("scope").GetString(), Is.EqualTo("object"));
         Assert.That(insert.GetProperty("count").GetInt32(), Is.EqualTo(1));
+    }
+
+    #endregion
+
+    #region Logins that can write still write nothing through query_table
+
+    /// <summary>
+    /// Up to 2.3.5, 'where' and 'order_by' could each end the clause they went into and stack a second
+    /// statement, which SQL Server ran with whatever the login was allowed to do. The inserter may
+    /// INSERT into dbo.Instrumento and the owner may do anything, so here nothing but query_table
+    /// itself stands in the way.
+    /// </summary>
+    private static IEnumerable<TestCaseData> StackedWrites() =>
+    [
+        new TestCaseData("where", "1=1) INSERT INTO dbo.Instrumento (Codigo, Descricao) VALUES ('STACKED', N'Stacked') --")
+            .SetArgDisplayNames("where", "INSERT after a closed parenthesis"),
+        new TestCaseData("where", "1=1) DELETE FROM dbo.Instrumento WHERE Codigo = 'WEGE3' --")
+            .SetArgDisplayNames("where", "DELETE after a closed parenthesis"),
+        new TestCaseData("order_by", "InstrumentoId; INSERT INTO dbo.Instrumento (Codigo, Descricao) VALUES ('STACKED', N'Stacked')")
+            .SetArgDisplayNames("order_by", "INSERT after a semicolon"),
+        new TestCaseData("order_by", "InstrumentoId DELETE FROM dbo.Instrumento WHERE Codigo = 'WEGE3' --")
+            .SetArgDisplayNames("order_by", "DELETE with no separator"),
+    ];
+
+    [TestCaseSource(nameof(StackedWrites))]
+    public void Inserter_QueryTable_WritesNothingThroughAStackedStatement(string parameter, string value) =>
+        AssertWritesNothing(Inserter, parameter, value);
+
+    [TestCaseSource(nameof(StackedWrites))]
+    public void Owner_QueryTable_WritesNothingThroughAStackedStatement(string parameter, string value) =>
+        AssertWritesNothing(Owner, parameter, value);
+
+    private static void AssertWritesNothing(SchemaReader reader, string parameter, string value)
+    {
+        var before = InstrumentoCodes();
+
+        var ex = Assert.Throws<ToolInputException>(() => reader.QueryTable(
+            "Instrumento", schema: "dbo", columns: null,
+            where: parameter == "where" ? value : null,
+            orderBy: parameter == "order_by" ? value : null,
+            top: 10, skip: 0, maxRows: 100));
+
+        Assert.Multiple(() =>
+        {
+            // Refused by query_table before anything was sent, not rejected by SQL Server afterwards.
+            Assert.That(ex!.Message, Does.StartWith($"'{parameter}'"));
+            Assert.That(InstrumentoCodes(), Is.EqualTo(before), "dbo.Instrumento must not change.");
+        });
+    }
+
+    /// <summary>Every code in dbo.Instrumento, read as the owner and without going through the reader.</summary>
+    private static List<string> InstrumentoCodes()
+    {
+        using var conn = new SqlConnection(_db.ConnectionString);
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT Codigo FROM dbo.Instrumento ORDER BY Codigo;";
+        using var reader = cmd.ExecuteReader();
+        var codes = new List<string>();
+        while (reader.Read()) codes.Add(reader.GetString(0));
+        return codes;
     }
 
     #endregion
