@@ -144,7 +144,8 @@ public sealed class SqlTools
         "Returns the full structure of one table or view: columns with an unambiguous " +
         "type_declaration (such as 'nvarchar(250)'), max_length_chars, every extended property, " +
         "computed-column definitions and whether they are persisted; plus primary key, foreign keys, " +
-        "check and unique constraints, and indexes with key column order and declared key width. Call " +
+        "check and unique constraints, and indexes with key column order and declared key width, leaving " +
+        "hypothetical ones to get_index_health. Call " +
         "it before query_table to learn exact column names and types; for a view's SQL text use " +
         "get_view_definition. max_length is the raw sys.columns value in BYTES, so reason about text " +
         "length with type_declaration or max_length_chars.")]
@@ -390,11 +391,15 @@ public sealed class SqlTools
 
     [McpServerTool(Title = "Index health", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
-        "Reports index health by schema: duplicate index candidates, unused indexes and missing-index " +
-        "suggestions. Use it when reviewing indexing or slow queries; for one table's indexes use " +
-        "get_table_schema. Unused and missing indexes come from server DMVs, which reset when SQL " +
+        "Reports index health by schema: duplicate index candidates, unused indexes, missing-index " +
+        "suggestions, and hypothetical indexes, which the Database Engine Tuning Advisor leaves behind and " +
+        "no query uses. Two B-tree indexes are duplicates with the same keys in the same order, in the same " +
+        "directions or all reversed, the same included columns in any order and the same filter; each pair " +
+        "says whether each index is unique and whether it is clustered, and indexes behind primary keys and " +
+        "unique constraints are not compared. Use it when reviewing indexing or slow queries; for one " +
+        "table's indexes use get_table_schema. Unused and missing indexes come from server DMVs, which reset when SQL " +
         "Server restarts; without VIEW SERVER STATE they come back null and 'visibility.unavailable' " +
-        "says why, while duplicates are still reported.")]
+        "says why, while duplicates and hypothetical indexes are still reported.")]
     public string get_index_health(
         [Description("Name of the database as registered in the configuration.")]
         string database,

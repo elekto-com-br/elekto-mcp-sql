@@ -73,7 +73,7 @@ with no warranties of any kind.
 | `get_dependency_graph`     | Object dependency edges (FK + SQL dependencies)              |
 | `get_table_usage`          | References to a table across FKs and SQL modules             |
 | `get_data_profile`         | Column profile (null ratio, distinct count, min/max, top values) |
-| `get_index_health`         | Duplicate/unused index diagnostics + missing-index suggestions |
+| `get_index_health`         | Duplicate/unused index diagnostics + missing-index suggestions + leftover hypothetical indexes |
 | `get_table_statistics`     | Optimizer statistics of a table: last update, sample, modifications and distance to the automatic update; a statistic's histogram and density vector, and where a value falls in it |
 | `get_optimizer_settings`   | Settings that change plans: compatibility level and cardinality estimator, statistics options, scoped configurations, Query Store state, server parallelism options and trace flags |
 | `compare_schemas`          | Compares table/column structure between two configured databases |
