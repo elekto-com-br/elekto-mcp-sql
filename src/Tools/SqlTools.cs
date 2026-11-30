@@ -290,10 +290,13 @@ public sealed class SqlTools
                      "Example: 'ReferenceDate, Source, Close'. Empty or '*' returns every column. " +
                      "Reserved words need no quoting or brackets.")]
         string columns = "",
-        [Description("WHERE clause without the WHERE keyword, as SQL. " +
+        [Description("WHERE clause without the WHERE keyword: one boolean expression, which may call " +
+                     "functions and hold subqueries. Comments, ';', a second statement, tables on a linked " +
+                     "server and system functions that read server files are refused. " +
                      "Example: \"Source = 'BDS' AND ReferenceDate >= '2026-01-01'\"")]
         string where = "",
-        [Description("ORDER BY clause without the ORDER BY keyword. Example: 'ReferenceDate DESC, Name'")]
+        [Description("ORDER BY list without the ORDER BY keywords: columns or expressions separated by " +
+                     "commas, each optionally followed by ASC or DESC. Example: 'ReferenceDate DESC, Name'")]
         string order_by = "",
         [Description("Maximum number of rows to return (default 100, capped by the per-database limit).")]
         int top = 100,
