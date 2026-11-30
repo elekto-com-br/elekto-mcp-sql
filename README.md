@@ -76,6 +76,10 @@ with no warranties of any kind.
 | `get_index_health`         | Duplicate/unused index diagnostics + missing-index suggestions + leftover hypothetical indexes |
 | `get_table_statistics`     | Optimizer statistics of a table: last update, sample, modifications and distance to the automatic update; a statistic's histogram and density vector, and where a value falls in it |
 | `get_optimizer_settings`   | Settings that change plans: compatibility level and cardinality estimator, statistics options, scoped configurations, Query Store state, server parallelism options and trace flags |
+| `list_query_store_regressions` | Queries that got slower or heavier, vary the most or changed plan, comparing a recent window with the days before it, from the Query Store |
+| `find_query_store_queries` | Query Store queries by part of their text or by the procedure, function or trigger that runs them, with their totals in a window |
+| `get_query_store_history`  | One query's Query Store history: SET options, up to 20 plans with their compile times, per plan and per day, hour or interval its executions, durations, CPU, reads and DOP, and each plan's waits by category over the window |
+| `get_query_plan_summary`   | A Query Store plan summarized: compiled parameter values, statistics used, warnings, missing indexes and the costliest operators as a compact tree |
 | `compare_schemas`          | Compares table/column structure between two configured databases |
 | `generate_dependency_dot`  | Graphviz DOT dependency graph with node metadata (`node_kind`) |
 | `query_table`              | SELECT from a table or view with filtering, grouping, secure aggregates, sorting, sampling and pagination |
@@ -844,22 +848,42 @@ ALTER ROLE db_datareader ADD MEMBER [mcp_reader];  -- tables and views; also cov
 GRANT VIEW DEFINITION TO [mcp_reader];             -- procedures, functions, view text, complete dependencies
 
 USE master;
-GRANT VIEW SERVER STATE TO [mcp_reader];           -- get_index_health: unused and missing indexes
+GRANT VIEW SERVER STATE TO [mcp_reader];           -- get_index_health: unused and missing indexes; the Query Store tools
 ```
 
-On SQL Server 2022 and later the last grant can be narrowed to the permission the index DMVs
-actually need:
+`VIEW SERVER STATE` implies `VIEW DATABASE STATE` in every database, which is all the Query Store
+tools need. To give them that without the server permission, grant it in the database instead:
+
+```sql
+USE [YourDatabase];
+GRANT VIEW DATABASE STATE TO [mcp_reader];         -- the Query Store tools
+```
+
+On SQL Server 2022 and later both can be narrowed to the performance half that the tools actually
+need. The server one covers `get_index_health` and the Query Store tools:
 
 ```sql
 USE master;
 GRANT VIEW SERVER PERFORMANCE STATE TO [mcp_reader];
 ```
 
+The database one covers the Query Store tools alone:
+
+```sql
+USE [YourDatabase];
+GRANT VIEW DATABASE PERFORMANCE STATE TO [mcp_reader];
+```
+
+Without `VIEW DEFINITION` the Query Store tools still work, but SQL Server hides the name of every
+procedure, function and trigger the login holds no permission on, so their queries show `object` null
+with their `object_id`.
+
 | Permission | Without it |
 | ---------- | ---------- |
 | `db_datareader` (SELECT on the database) | Tables and views the login holds no grant on are left out; `query_table` fails on them and `get_table_statistics` cannot read their statistics. If the login is not in `db_datareader`, `sys.sql_expression_dependencies` also needs `GRANT SELECT ON sys.sql_expression_dependencies` |
 | `VIEW DEFINITION` on the database | Procedures and functions are left out, view and module text is hidden, dependencies are incomplete |
 | `VIEW SERVER STATE` (2022+: `VIEW SERVER PERFORMANCE STATE`) | `get_index_health` returns the duplicate indexes only |
+| `VIEW DATABASE STATE` (2022+: `VIEW DATABASE PERFORMANCE STATE`), or `VIEW SERVER STATE` | The Query Store tools fail, saying which `GRANT` adds it |
 
 `get_optimizer_settings` reads views open to every login on the versions tested. Microsoft's
 documentation asks for `VIEW SERVER PERFORMANCE STATE` on `sys.configurations` from SQL Server 2022 and

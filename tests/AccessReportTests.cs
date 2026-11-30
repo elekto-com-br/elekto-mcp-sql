@@ -13,7 +13,7 @@ namespace Elekto.Mcp.Sql.Tests;
 [TestFixture]
 public class AccessReportTests
 {
-    private static readonly SchemaReader.GrantNeeds Everything = new(true, true, true, true);
+    private static readonly SchemaReader.GrantNeeds Everything = new(true, true, true, true, DatabaseState: true);
 
     [TestCase(14, "VIEW SERVER STATE")]
     [TestCase(15, "VIEW SERVER STATE")]
@@ -80,6 +80,32 @@ public class AccessReportTests
             new SchemaReader.GrantNeeds(ViewDefinition: false, SelectOnDatabase: false, SqlDependencies: true, ServerState: false));
 
         Assert.That(script, Is.EqualTo("USE [Risk];\nGRANT SELECT ON sys.sql_expression_dependencies TO [reader];"));
+    }
+
+    [TestCase(14, "VIEW DATABASE STATE")]
+    [TestCase(15, "VIEW DATABASE STATE")]
+    [TestCase(16, "VIEW DATABASE PERFORMANCE STATE")]
+    [TestCase(17, "VIEW DATABASE PERFORMANCE STATE")]
+    public void DatabaseStatePermission_FollowsTheVersion(int major, string expected) =>
+        Assert.That(SchemaReader.DatabaseStatePermission(major), Is.EqualTo(expected));
+
+    [Test]
+    public void GrantScript_QueryStoreAlone_GrantsTheDatabasePermissionInTheDatabase()
+    {
+        var script = SchemaReader.BuildGrantScript("Risk", "reader", "reader_login", 16,
+            new SchemaReader.GrantNeeds(false, false, false, ServerState: false, DatabaseState: true));
+
+        Assert.That(script, Is.EqualTo("USE [Risk];\nGRANT VIEW DATABASE PERFORMANCE STATE TO [reader];"));
+    }
+
+    [Test]
+    public void GrantScript_QueryStoreWithTheServerPermission_LetsTheServerOneCoverIt()
+    {
+        var script = SchemaReader.BuildGrantScript("Risk", "reader", "reader_login", 15,
+            new SchemaReader.GrantNeeds(false, false, false, ServerState: true, DatabaseState: true));
+
+        Assert.That(script, Is.EqualTo("USE master;\nGRANT VIEW SERVER STATE TO [reader_login];"),
+            "VIEW SERVER STATE implies VIEW DATABASE STATE in every database.");
     }
 
     [Test]
