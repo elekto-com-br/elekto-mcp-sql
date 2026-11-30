@@ -151,18 +151,19 @@ jobs:
           name: package
           path: dist
 
-      # The notes are the README's "What changed in <version>" section when there is one
+      # The notes are the version's section of CHANGELOG.md ("## X.Y.Z - date") when there is one
       - name: Write release notes
         shell: bash
         run: |
           VERSION=${GITHUB_REF_NAME#v}
-          # Drop a stray CR, so a heading saved with CRLF still matches
-          awk -v h="## What changed in ${VERSION}" '
+          # Drop a stray CR, so a heading saved with CRLF still matches; the space required after the
+          # version keeps 2.3.1 from matching 2.3.10
+          awk -v h="## ${VERSION}" '
             { sub(/\r$/, "") }
-            $0 == h { on = 1; next }
+            $0 == h || index($0, h " ") == 1 { on = 1; next }
             on && /^## / { exit }
             on { print }
-          ' README.md > notes.md
+          ' CHANGELOG.md > notes.md
 
           if ! grep -q '[^[:space:]]' notes.md; then
             : > notes.md

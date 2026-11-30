@@ -79,7 +79,8 @@ third-party code away from anything that can publish:
 
 ## Releases
 
-1. Add a `## What changed in X.Y.Z` section to `README.md`; it becomes the GitHub Release notes.
+1. Add a `## X.Y.Z - YYYY-MM-DD` section at the top of `CHANGELOG.md`; it becomes the GitHub Release
+   notes. The README keeps no release history, only a link to the changelog.
 2. Set `<Version>` in `src/Elekto.Mcp.Sql.csproj`; it must equal the tag.
 3. Commit as `chore(release): X.Y.Z`, push, and wait for CI on `main` to pass.
 4. Push the annotated tag: `git tag -a vX.Y.Z -m "X.Y.Z" && git push origin vX.Y.Z`.
