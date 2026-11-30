@@ -1052,7 +1052,7 @@ public sealed partial class SchemaReader
     public string GetIndexHealth(string? schema)
     {
         using var conn = OpenConnection();
-        var unavailable = new List<object>();
+        var unavailable = new List<UnavailableSection>();
 
         // Two indexes are duplicates when each serves the queries the other does: B-trees on one table
         // with the same keys in the same order, in the same directions or all reversed (a backward scan
@@ -1199,7 +1199,7 @@ public sealed partial class SchemaReader
         missingCmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
         var missingIndexes = TryDmvSection(missingCmd, "missing_index_suggestions", unavailable);
 
-        var visibility = Visibility([unavailable.Count == 0 ? null : NoServerStateNote]);
+        var visibility = Visibility(UnavailableNotes(unavailable, NoServerStateNote), unavailable.Any(u => u.Denied));
         if (unavailable.Count > 0) visibility["unavailable"] = unavailable;
 
         var result = new Dictionary<string, object?>
@@ -1216,22 +1216,25 @@ public sealed partial class SchemaReader
     }
 
     /// <summary>
-    /// Runs one of the sections of <see cref="GetIndexHealth"/> that read server-state DMVs. A login
-    /// without the permission used to fail the whole call, taking with it the duplicate-index section
-    /// that only reads the catalog; now the section comes back null and says why. Any SQL error is
-    /// caught, not only the permission ones: a restricted login has been seen to get 15562 here
-    /// rather than the 300 the documentation leads one to expect.
+    /// Runs one section of a response that reads server-state DMVs or option views. A login without the
+    /// permission used to fail the whole call, taking with it the sections that only read the catalog;
+    /// now the section comes back null and says why. Any SQL error is caught, not only the permission
+    /// ones: a restricted login has been seen to get 15562 here rather than the 300 the documentation
+    /// leads one to expect. Each failure records whether it was a permission error, the one kind
+    /// check_permissions can help with. An error that closed the connection is not caught: nothing after
+    /// it could be read, and the call fails with that error rather than with the next command's
+    /// complaint about a closed connection.
     /// </summary>
-    private static List<Dictionary<string, object?>>? TryDmvSection(
-        SqlCommand cmd, string section, List<object> unavailable)
+    internal static List<Dictionary<string, object?>>? TryDmvSection(
+        SqlCommand cmd, string section, List<UnavailableSection> unavailable)
     {
         try
         {
             return QueryToRows(cmd);
         }
-        catch (SqlException ex)
+        catch (SqlException ex) when (cmd.Connection?.State == ConnectionState.Open)
         {
-            unavailable.Add(new { section, error_number = ex.Number, error = ex.Message });
+            unavailable.Add(UnavailableSection.From(section, ex));
             return null;
         }
     }

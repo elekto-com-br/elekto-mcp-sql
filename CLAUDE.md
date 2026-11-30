@@ -23,7 +23,7 @@ LF everywhere (`.gitattributes`: `* text=auto eol=lf`). Never introduce CRLF.
 - `src/Configuration/`: where connections come from (`ConnectionConfig`), the registry that lets
   the server start without any (`ConnectionRegistry`), and the guidance returned when none is
   configured (`SetupGuide`).
-- `src/Tools/SqlTools.cs`: the 21 MCP tools. `ToolResponse` turns failures into `ok: false`
+- `src/Tools/SqlTools.cs`: the 23 MCP tools. `ToolResponse` turns failures into `ok: false`
   content; `ServerInstructions` is what clients show the model on connecting.
 - `src/Data/`: `SchemaReader` holds all SQL; every query is read-only. `ClauseValidator` parses
   `query_table`'s free-text `where` and `order_by` with ScriptDom before anything is sent, and the

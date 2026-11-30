@@ -74,6 +74,8 @@ with no warranties of any kind.
 | `get_table_usage`          | References to a table across FKs and SQL modules             |
 | `get_data_profile`         | Column profile (null ratio, distinct count, min/max, top values) |
 | `get_index_health`         | Duplicate/unused index diagnostics + missing-index suggestions + leftover hypothetical indexes |
+| `get_table_statistics`     | Optimizer statistics of a table: last update, sample, modifications and distance to the automatic update; a statistic's histogram and density vector, and where a value falls in it |
+| `get_optimizer_settings`   | Settings that change plans: compatibility level and cardinality estimator, statistics options, scoped configurations, Query Store state, server parallelism options and trace flags |
 | `compare_schemas`          | Compares table/column structure between two configured databases |
 | `generate_dependency_dot`  | Graphviz DOT dependency graph with node metadata (`node_kind`) |
 | `query_table`              | SELECT from a table or view with filtering, grouping, secure aggregates, sorting, sampling and pagination |
@@ -855,9 +857,14 @@ GRANT VIEW SERVER PERFORMANCE STATE TO [mcp_reader];
 
 | Permission | Without it |
 | ---------- | ---------- |
-| `db_datareader` (SELECT on the database) | Tables and views the login holds no grant on are left out; `query_table` fails on them. If the login is not in `db_datareader`, `sys.sql_expression_dependencies` also needs `GRANT SELECT ON sys.sql_expression_dependencies` |
+| `db_datareader` (SELECT on the database) | Tables and views the login holds no grant on are left out; `query_table` fails on them and `get_table_statistics` cannot read their statistics. If the login is not in `db_datareader`, `sys.sql_expression_dependencies` also needs `GRANT SELECT ON sys.sql_expression_dependencies` |
 | `VIEW DEFINITION` on the database | Procedures and functions are left out, view and module text is hidden, dependencies are incomplete |
 | `VIEW SERVER STATE` (2022+: `VIEW SERVER PERFORMANCE STATE`) | `get_index_health` returns the duplicate indexes only |
+
+`get_optimizer_settings` reads views open to every login on the versions tested. Microsoft's
+documentation asks for `VIEW SERVER PERFORMANCE STATE` on `sys.configurations` from SQL Server 2022 and
+for `VIEW DATABASE STATE` on the Query Store options, so a section a login cannot read comes back
+`null`, and `visibility.unavailable` carries SQL Server's error.
 
 None of these lets the login change data or schema. Run `check_permissions` against the
 database to see which are missing — it prints the statements for that login and that
@@ -865,8 +872,11 @@ server version.
 
 ## Limits and Security
 
-- Read-only: the tools only read, with SELECT on tables, views and the catalog. No tool runs DML or
-  executes a procedure.
+- Read-only: the tools only read, with SELECT on tables, views, the catalog and dynamic management
+  views, plus two read-only DBCC commands: `DBCC SHOW_STATISTICS ... WITH DENSITY_VECTOR`, for the
+  density vector in `get_table_statistics`, and `DBCC TRACESTATUS(-1)`, for the global trace flags in
+  `get_optimizer_settings` (and in `get_table_statistics` below compatibility level 130). No tool runs
+  DML or executes a procedure.
 - `query_table` builds SQL internally from validated parameters. Identifiers (table, schema,
   columns) are validated against a regular expression before being composed into SQL.
 - `where` and `order_by` are accepted as free text, for flexibility, but not as just any text.
