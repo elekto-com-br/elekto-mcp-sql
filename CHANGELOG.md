@@ -3,6 +3,37 @@
 What changed in each version of Elekto.Mcp.Sql, the newest first. Each section is also the text of
 that version's [GitHub Release](https://github.com/elekto-com-br/elekto-mcp-sql/releases).
 
+## 2.4.0 - 2026-11-29
+
+Six new tools for when a query is slow or its plan changed, 27 in all, and fixes to figures that
+other tools reported wrong. No field is removed or renamed: some results gain fields, and some
+values change because they were wrong.
+
+| New tool | What it answers |
+| -------- | --------------- |
+| `get_table_statistics` | A table's statistics with what the optimizer was told: last update, rows sampled, modifications since, and how far each is from the automatic update; for one statistic, its histogram and density vector, and where a given value falls in it |
+| `get_optimizer_settings` | What changes a plan without showing in the query: compatibility level and the cardinality estimator it implies, statistics options, database scoped configurations, the Query Store state, and the server's parallelism options and global trace flags |
+| `list_query_store_regressions` | The queries that got slower or heavier, vary the most or changed plan, comparing a recent window with the days before it |
+| `find_query_store_queries` | Query Store queries by part of their text, matched as written, or by the procedure, function or trigger that runs them, with their totals in a window |
+| `get_query_store_history` | One query's plans and, per plan and per day, hour or interval, its executions, durations, CPU, reads and DOP, with each plan's waits and the SET options it compiled with |
+| `get_query_plan_summary` | A Query Store plan reduced to what a reader acts on: compiled parameter values, statistics used, warnings, missing indexes and the costliest operators |
+
+The Query Store tools need `VIEW DATABASE STATE` in the database (`VIEW DATABASE PERFORMANCE STATE`
+from SQL Server 2022), which `VIEW SERVER STATE` implies; without it they fail and name the GRANT, and
+[Recommended permissions](https://github.com/elekto-com-br/elekto-mcp-sql#recommended-permissions)
+lists them all. A Query Store turned off keeps what it recorded, and the tools still read it, with a
+note. `get_table_statistics` and `get_optimizer_settings` read catalog views and run two read-only
+DBCC commands, `SHOW_STATISTICS ... WITH DENSITY_VECTOR` and `TRACESTATUS(-1)`.
+
+| Change in an existing tool | Why |
+| -------------------------- | --- |
+| `list_tables` and `get_schema_summary` report `index_mb`, count the nonclustered indexes there instead of in `data_mb`, and count each table's rows once | `index_mb` was always 0, and rows were counted once per allocation unit (in `get_schema_summary`, once per index as well) |
+| `get_index_health` calls duplicates only B-trees with the same keys in the same order and directions (or all reversed), the same included columns in any order and the same filter; each pair gains `filter_definition`, `index_a_type`, `index_b_type`, `index_a_is_unique` and `index_b_is_unique` | It paired any two indexes whose column names matched, so two with different filters or key directions, and a primary XML index with its secondary one, came out as duplicates, while two that include the same columns in another order did not |
+| `get_index_health` gains `hypothetical_indexes`, and it and `get_table_schema` leave hypothetical indexes out of everything else | The Database Engine Tuning Advisor leaves these behind: they hold statistics but no data, no query uses them, and they were paired as duplicates or listed as unused |
+| `get_index_health` and `get_table_schema` read an index with a long list of included columns | Its column names, joined as `sysname`, passed 4,000 characters and failed the call |
+| `check_permissions` gains a `query_store` area | It says whether the Query Store tools can run, and what is missing when they cannot |
+| In a database whose name contains a dot, `check_permissions` and the visibility notes no longer report a sysadmin as lacking `VIEW DEFINITION` and `SELECT` | The permission check was given the database name unquoted |
+
 ## 2.3.6 - 2026-11-29
 
 A security fix for `query_table`, which every earlier version needs
