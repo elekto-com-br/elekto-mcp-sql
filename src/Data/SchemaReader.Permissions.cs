@@ -3,6 +3,7 @@
 // See the LICENSE file for the full license text.
 
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Data.SqlClient;
 
 namespace Elekto.Mcp.Sql.Data;
@@ -50,6 +51,25 @@ public sealed partial class SchemaReader
     private const string NoServerStateNote =
         "The login cannot read the index usage and missing-index DMVs, which need VIEW SERVER STATE "
         + "(or, from SQL Server 2022, VIEW SERVER PERFORMANCE STATE).";
+
+    private const string FailedSectionsNote =
+        "Some sections failed for a reason other than a missing permission; 'unavailable' names each one with "
+        + "SQL Server's error. A timeout or a deadlock may pass on a second call.";
+
+    /// <summary>
+    /// A section SQL Server would not read, as 'visibility.unavailable' lists it: the section, the error
+    /// number and SQL Server's message. Whether the error was a refused permission is not listed; it decides
+    /// the notes, and whether check_permissions can help.
+    /// </summary>
+    internal sealed record UnavailableSection(
+        [property: JsonPropertyName("section")] string Section,
+        [property: JsonPropertyName("error_number")] int ErrorNumber,
+        [property: JsonPropertyName("error")] string Error,
+        [property: JsonIgnore] bool Denied)
+    {
+        public static UnavailableSection From(string section, SqlException ex) =>
+            new(section, ex.Number, ex.Message, SqlErrorHint.IsPermission(ex));
+    }
 
     private static readonly string[] SystemSchemas =
     [
@@ -124,15 +144,31 @@ public sealed partial class SchemaReader
     /// The block a response carries to say whether it shows everything. <c>complete</c> is always
     /// present; the notes and the hint appear only when something is missing.
     /// </summary>
-    private static Dictionary<string, object?> Visibility(IEnumerable<string?> notes)
+    /// <param name="notes">What is missing, one note each; nulls are skipped.</param>
+    /// <param name="permissionsCanHelp">
+    /// False when check_permissions would find nothing missing, as when a DENY on one object or a failed
+    /// DBCC is the cause: the hint would then send the caller round in a circle.
+    /// </param>
+    private static Dictionary<string, object?> Visibility(IEnumerable<string?> notes, bool permissionsCanHelp = true)
     {
         var missing = notes.Where(n => n is not null).ToList();
         var block = new Dictionary<string, object?> { ["complete"] = missing.Count == 0 };
         if (missing.Count == 0) return block;
 
         block["notes"] = missing;
-        block["hint"] = CheckPermissionsHint;
+        if (permissionsCanHelp) block["hint"] = CheckPermissionsHint;
         return block;
+    }
+
+    /// <summary>
+    /// The notes for the sections SQL Server would not read: <paramref name="deniedNote"/> when it refused
+    /// some for a missing permission, and another when some failed for a reason no permission fixes, such
+    /// as a timeout or a deadlock.
+    /// </summary>
+    internal static IEnumerable<string> UnavailableNotes(IReadOnlyCollection<UnavailableSection> unavailable, string deniedNote)
+    {
+        if (unavailable.Any(u => u.Denied)) yield return deniedNote;
+        if (unavailable.Any(u => !u.Denied)) yield return FailedSectionsNote;
     }
 
     private static string? DefinitionsHiddenNote(AccessProbe probe) =>

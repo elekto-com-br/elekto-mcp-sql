@@ -73,7 +73,7 @@ with no warranties of any kind.
 | `get_dependency_graph`     | Object dependency edges (FK + SQL dependencies)              |
 | `get_table_usage`          | References to a table across FKs and SQL modules             |
 | `get_data_profile`         | Column profile (null ratio, distinct count, min/max, top values) |
-| `get_index_health`         | Duplicate/unused index diagnostics + missing-index suggestions |
+| `get_index_health`         | Duplicate/unused index diagnostics + missing-index suggestions + leftover hypothetical indexes |
 | `get_table_statistics`     | Optimizer statistics of a table: last update, sample, modifications and distance to the automatic update; a statistic's histogram and density vector, and where a value falls in it |
 | `get_optimizer_settings`   | Settings that change plans: compatibility level and cardinality estimator, statistics options, scoped configurations, Query Store state, server parallelism options and trace flags |
 | `list_query_store_regressions` | Queries that got slower, vary the most or changed plan, comparing a recent window with the days before it, from the Query Store |
@@ -197,6 +197,42 @@ correct a call whose hint says nothing in it is wrong.
 The tool also moves to the MCP C# SDK 2.4.0 (it was 2.2.0), and to `Microsoft.Extensions.Hosting`
 and `System.Security.Cryptography.Pkcs` 10.0.15. All of it stays on the .NET 10 line, so the tool
 still needs only the .NET 10 runtime.
+
+## What changed in 2.3.6
+
+A security fix for `query_table`, which every earlier version needs
+([GHSA-g9cv-w79w-2hjh](https://github.com/elekto-com-br/elekto-mcp-sql/security/advisories/GHSA-g9cv-w79w-2hjh)).
+Its `where` and `order_by` went into the SELECT as written, so either could close the clause it
+went into and append a statement of its own, which SQL Server ran with whatever the login was
+allowed to do: on a login that can write, an agent, or a prompt injected into what it reads, could
+change or delete data through a server that promises only to read. Update the global tool with
+`dotnet tool update -g Elekto.Mcp.Sql`; a `dnx` configuration that names no version picks up 2.3.6
+by itself. Until then, only the login keeps the server read-only, so check that `check_permissions`
+reports no `write_access`.
+
+No tool or parameter changes shape, but `query_table` now refuses some clauses it used to send.
+Before anything goes to SQL Server, Microsoft's T-SQL parser
+([ScriptDom](https://github.com/microsoft/SqlScriptDOM)) must read `where` as one boolean
+expression and `order_by` as one ORDER BY list, and the assembled command as a single SELECT.
+Functions and subqueries are still accepted. These are refused, and a call that only read could
+have used some of them:
+
+- a comment or a `;`, even at the end;
+- `OPENROWSET`, `OPENDATASOURCE`, `OPENQUERY` and a name in four parts
+  (`server.database.schema.object`), which reach past the connection the tool was given, to another
+  server or to a file;
+- `NEXT VALUE FOR`, which advances a sequence;
+- the system functions that open a file or a URL at a path they are handed, such as
+  `sys.dm_os_file_exists` and `sys.fn_xe_file_target_read_file` (the full list is under
+  [Limits and Security](#limits-and-security)), under any spelling SQL Server reads as theirs, and
+  `sys.dm_exec_describe_first_result_set`, which compiles a query text handed to it in a string. On
+  a path such as `\\host\share`, SQL Server signs in to that host as its service account, and
+  `sys.dm_os_file_exists` did so for a login with no server permission at all;
+- a clause longer than 16,384 characters.
+
+A call with a `where` or an `order_by` makes one more round trip, in which SQL Server is asked how
+it reads the names in them. The parser ships with the tool, so the package grows from about 4.8 MB
+to 7 MB. The tool also moves to `Microsoft.Data.SqlClient` 7.1.2 (it was 7.1.1).
 
 ## Reading the Results
 
@@ -850,11 +886,44 @@ server version.
 
 ## Limits and Security
 
-- Read-only: only SELECT on tables and views. DML and procedure/function execution are not supported.
+- Read-only: the tools only read, with SELECT on tables, views, the catalog and dynamic management
+  views, plus two read-only DBCC commands: `DBCC SHOW_STATISTICS ... WITH DENSITY_VECTOR`, for the
+  density vector in `get_table_statistics`, and `DBCC TRACESTATUS(-1)`, for the global trace flags in
+  `get_optimizer_settings` (and in `get_table_statistics` below compatibility level 130). No tool runs
+  DML or executes a procedure.
 - `query_table` builds SQL internally from validated parameters. Identifiers (table, schema,
   columns) are validated against a regular expression before being composed into SQL.
-- The WHERE clause is accepted as free text (necessary for flexibility), but DML is impossible
-  since the command is always built as `SELECT TOP n ... FROM [t] WHERE ...`.
+- `where` and `order_by` are accepted as free text, for flexibility, but not as just any text.
+  Before anything is sent, Microsoft's T-SQL parser
+  ([ScriptDom](https://github.com/microsoft/SqlScriptDOM)) must read `where` as one boolean
+  expression and `order_by` as one ORDER BY list, and the assembled command as a single SELECT.
+  Functions and subqueries are accepted; a second statement, a `;`, a comment, `OPENROWSET`,
+  `OPENDATASOURCE`, `OPENQUERY`, a name in four parts (`server.database.schema.object`, which SQL
+  Server reads through a linked server, as whatever login that server maps to) and
+  `NEXT VALUE FOR` are refused, and so is a clause longer than 16,384 characters. Up to 2.3.5
+  neither clause was checked
+  ([GHSA-g9cv-w79w-2hjh](https://github.com/elekto-com-br/elekto-mcp-sql/security/advisories/GHSA-g9cv-w79w-2hjh)):
+  either could close the clause it went into and append a statement of its own, which SQL Server
+  ran whenever the login was allowed to.
+- The system functions that open a file or a URL at a path they are given are refused as well:
+  `sys.dm_os_file_exists`, `sys.dm_os_enumerate_filesystem`, `sys.fn_xe_file_target_read_file`,
+  `sys.fn_get_audit_file` and `sys.fn_get_audit_file_v2`, `sys.fn_trace_gettable`,
+  `sys.fn_dump_dblog` and `sys.fn_dump_dblog_xtp`, `sys.fn_filelog`, `sys.fn_full_dblog` and
+  `sys.fn_ledger_retrieve_digests_from_url`. Given a path such as `\\host\share\file`, SQL Server
+  opens it on that host and signs in there as its service account, handing the host credentials
+  to crack or relay. On SQL Server 2025, `sys.dm_os_file_exists` does so for a login with no server
+  permission at all, and `sys.fn_xe_file_target_read_file` for one with the `VIEW SERVER STATE`
+  that [Recommended permissions](#recommended-permissions) suggests. So is
+  `sys.dm_exec_describe_first_result_set`, which compiles a query text handed to it in a string,
+  out of the parser's reach.
+- These functions are refused under any spelling SQL Server reads as theirs. SQL Server compares
+  names under the database's collation, which can ignore spaces at the end of a name, invisible
+  characters and emoji, and read full-width letters, and accented ones where the collation ignores
+  accents, as plain letters. So, before it runs the command, `query_table` asks SQL Server, through
+  `sys.all_objects`, whether it reads any name in `where` or `order_by` as one of them.
+- The parser checks the shape of the command, not what the login may do: what a query can read,
+  and what the functions it calls do, is still up to the login's permissions. Keep the login
+  read-only; `check_permissions` reports `write_access`.
 - `max_query_rows` caps the maximum number of rows returned per database (default 10,000).
   The `top` parameter in `query_table` is always clamped to this value, and the result says
   so via `top_requested` and `truncated` rather than quietly returning a short answer.

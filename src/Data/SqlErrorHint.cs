@@ -86,8 +86,9 @@ internal static class SqlErrorHint
         + "get_table_schema; if it should be there, check_permissions says what the login can see.";
 
     public const string Syntax =
-        "SQL Server could not parse the statement. The 'where' and 'order_by' clauses are passed as "
-        + "written, so a typo or a quoting mistake in either surfaces here.";
+        "SQL Server could not parse the statement. query_table checks 'where' and 'order_by' against the "
+        + "T-SQL grammar of SQL Server 2025 before sending them, so a clause that fails here most likely "
+        + "uses syntax newer than this server's version, which check_permissions reports.";
 
     public const string Login =
         "SQL Server answered, but refused the login or the database that this connection's configuration "
@@ -127,6 +128,12 @@ internal static class SqlErrorHint
             Kind.Timeout => Timeout,
             _ => Unknown
         };
+
+    /// <summary>Whether SQL Server refused the statement for a permission the login lacks.</summary>
+    public static bool IsPermission(SqlException ex) => IsPermission(Numbers(ex));
+
+    internal static bool IsPermission(IEnumerable<int> numbers) =>
+        Classify(numbers, connecting: false) == Kind.Permission;
 
     /// <summary>
     /// The error line: what happened, the error number and SQL Server's own message. A failure to

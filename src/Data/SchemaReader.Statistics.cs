@@ -2,6 +2,8 @@
 // This software is provided "as is", without warranty of any kind. Use at your own risk.
 // See the LICENSE file for the full license text.
 
+using System.Data;
+using System.Data.SqlTypes;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -30,19 +32,19 @@ namespace Elekto.Mcp.Sql.Data;
 public sealed partial class SchemaReader
 {
     private const string DynamicThresholdRule =
-        "MIN(500 + 20% of rows, SQRT(1000 * rows)), where rows is the table's row count when the statistic "
-        + "was last updated: the dynamic threshold of compatibility level 130 and later. 500 for a table of "
-        + "500 rows or fewer.";
+        "MIN(500 + 20% of rows, SQRT(1000 * rows)), rounded down, where rows is the table's row count when the "
+        + "statistic was last updated: the dynamic threshold of compatibility level 130 and later. 500 for a "
+        + "table of 500 rows or fewer.";
 
     private const string TraceFlag2371Rule =
-        "MIN(500 + 20% of rows, SQRT(1000 * rows)), where rows is the table's row count when the statistic "
-        + "was last updated: the dynamic threshold, which trace flag 2371 turns on below compatibility level "
-        + "130. 500 for a table of 500 rows or fewer.";
+        "MIN(500 + 20% of rows, SQRT(1000 * rows)), rounded down, where rows is the table's row count when the "
+        + "statistic was last updated: the dynamic threshold, which trace flag 2371 turns on below compatibility "
+        + "level 130. 500 for a table of 500 rows or fewer.";
 
     private const string FixedThresholdRule =
-        "500 + 20% of rows, where rows is the table's row count when the statistic was last updated: the "
-        + "threshold below compatibility level 130 (trace flag 2371 would make it dynamic). 500 for a table "
-        + "of 500 rows or fewer.";
+        "500 + 20% of rows, rounded down, where rows is the table's row count when the statistic was last "
+        + "updated: the threshold below compatibility level 130 (trace flag 2371 would make it dynamic). 500 for "
+        + "a table of 500 rows or fewer.";
 
     private const string TraceFlagsUnreadableNote =
         "DBCC TRACESTATUS could not be read, so trace flag 2371 is assumed off for the automatic-update "
@@ -55,18 +57,58 @@ public sealed partial class SchemaReader
     private const string AutoUpdateOffNote =
         "AUTO_UPDATE_STATISTICS is OFF: statistics change only when a job or a person updates them.";
 
-    /// <summary>Base types whose values the histogram lookup converts and compares.</summary>
-    private static readonly HashSet<string> ComparableKeyTypes = new(StringComparer.OrdinalIgnoreCase)
+    private const string DensityVectorUnreadableNote =
+        "The density vector could not be read: DBCC SHOW_STATISTICS failed, and 'unavailable' carries SQL "
+        + "Server's error.";
+
+    private const string HypotheticalIndexNote =
+        "Statistics with origin 'hypothetical_index' belong to hypothetical indexes, which hold statistics but "
+        + "no data: the Database Engine Tuning Advisor creates them to weigh an index without building it, and "
+        + "one still here is usually left over from a tuning session. Queries compile without them, so the "
+        + "optimizer neither estimates from their histograms nor updates them automatically, though UPDATE "
+        + "STATISTICS on the table does. DROP INDEX removes them.";
+
+    /// <summary>How the values of a column type are written as text, converted, and checked once converted.</summary>
+    private enum KeyFamily { Text, Binary, ExactNumber, ApproximateNumber, Bit, Temporal, Guid }
+
+    /// <summary>The types whose values the histogram lookup converts and compares, by family.</summary>
+    private static readonly Dictionary<string, KeyFamily> KeyFamilies = new(StringComparer.OrdinalIgnoreCase)
     {
-        "tinyint", "smallint", "int", "bigint", "decimal", "numeric", "money", "smallmoney", "float", "real",
-        "bit", "date", "datetime", "datetime2", "smalldatetime", "datetimeoffset", "time",
-        "char", "varchar", "nchar", "nvarchar", "binary", "varbinary", "uniqueidentifier"
+        ["char"] = KeyFamily.Text, ["varchar"] = KeyFamily.Text, ["nchar"] = KeyFamily.Text, ["nvarchar"] = KeyFamily.Text,
+        ["binary"] = KeyFamily.Binary, ["varbinary"] = KeyFamily.Binary,
+        ["tinyint"] = KeyFamily.ExactNumber, ["smallint"] = KeyFamily.ExactNumber, ["int"] = KeyFamily.ExactNumber,
+        ["bigint"] = KeyFamily.ExactNumber, ["decimal"] = KeyFamily.ExactNumber, ["numeric"] = KeyFamily.ExactNumber,
+        ["money"] = KeyFamily.ExactNumber, ["smallmoney"] = KeyFamily.ExactNumber,
+        ["float"] = KeyFamily.ApproximateNumber, ["real"] = KeyFamily.ApproximateNumber,
+        ["bit"] = KeyFamily.Bit,
+        ["date"] = KeyFamily.Temporal, ["datetime"] = KeyFamily.Temporal, ["datetime2"] = KeyFamily.Temporal,
+        ["smalldatetime"] = KeyFamily.Temporal, ["datetimeoffset"] = KeyFamily.Temporal, ["time"] = KeyFamily.Temporal,
+        ["uniqueidentifier"] = KeyFamily.Guid
     };
 
-    private static readonly HashSet<string> CharacterTypes = new(StringComparer.OrdinalIgnoreCase)
+    /// <summary>
+    /// For each date and time type, a type that holds what a caller can write for it, to tell whether the
+    /// conversion kept the value: seconds dropped by smalldatetime, a time of day dropped by date. datetime
+    /// is compared at three decimals, the way its values are written, since its 1/300-second steps never
+    /// equal a written .003 or .007 at more.
+    /// </summary>
+    private static readonly Dictionary<string, string> TemporalWideTypes = new(StringComparer.OrdinalIgnoreCase)
     {
-        "char", "varchar", "nchar", "nvarchar"
+        ["date"] = "datetime2(7)", ["smalldatetime"] = "datetime2(7)", ["datetime2"] = "datetime2(7)",
+        ["datetime"] = "datetime2(3)", ["datetimeoffset"] = "datetimeoffset(7)", ["time"] = "time(7)"
     };
+
+    /// <summary>A number as SQL Server's exact numeric types read it: a sign, digits and a dot for decimals.</summary>
+    private static readonly Regex PlainNumber = new(
+        @"^\s*[+-]?(?:[0-9]+(?:\.(?<fraction>[0-9]*))?|\.(?<fraction>[0-9]+))\s*$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>The numbers 1 to 200, from nothing a login needs permission on.</summary>
+    private const string TallyTo200 =
+        "(SELECT TOP (200) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n "
+        + "FROM (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) a (x) "
+        + "CROSS JOIN (VALUES (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) b (x) "
+        + "CROSS JOIN (VALUES (0), (0)) c (x)) tally";
 
     /// <summary>A collation name as sys.columns reports it, checked before it is written into a statement.</summary>
     private static readonly Regex CollationPattern = new(@"^[A-Za-z0-9_]+$", RegexOptions.Compiled);
@@ -78,6 +120,30 @@ public sealed partial class SchemaReader
     private sealed record HistogramStep(
         int Step, object? Key, string? KeyType, object RangeRows, object EqualRows, long DistinctRangeRows,
         object AverageRangeRows, int? ComparedToValue);
+
+    /// <summary>
+    /// How a value the caller wrote meets the histogram of one statistic, in SQL Server's own terms: the value
+    /// converted to the type of the statistic's first column, and every key converted the same way, both in
+    /// that column's collation. All of it is composed from the catalog, never from the caller, whose value
+    /// travels only as the parameter @value.
+    /// </summary>
+    /// <param name="Family">How values of the type are written and checked.</param>
+    /// <param name="BaseType">The column's system type, as TYPE_NAME gives it.</param>
+    /// <param name="Declaration">The column's type as a CREATE TABLE would write it.</param>
+    /// <param name="Scale">The column's scale, which bounds the decimals of an exact number.</param>
+    /// <param name="Typed">The conversion of @value to the column's type.</param>
+    /// <param name="Key">A histogram key, h.range_high_key, converted for comparison with the value.</param>
+    /// <param name="Unchanged">
+    /// A condition on the converted value, v.typed, that holds when the conversion kept the value written;
+    /// null where <see cref="KeepsValue"/> decides instead.
+    /// </param>
+    /// <param name="Echo">v.typed as a type sql_variant can hold, to read the converted value back.</param>
+    /// <param name="PrefixBytes">
+    /// For the (max) types, whose keys SQL Server cuts short, how many bytes of a value it keeps; 0 for the rest.
+    /// </param>
+    private sealed record KeyComparison(
+        KeyFamily Family, string BaseType, string Declaration, byte Scale, string Typed, string Key,
+        string? Unchanged, string Echo, int PrefixBytes);
 
     /// <summary>
     /// The statistics of one table or indexed view; with <paramref name="statistic"/>, also its histogram
@@ -98,7 +164,7 @@ public sealed partial class SchemaReader
         using var conn = OpenConnection();
         var target = ResolveTableOrView(conn, table, schema);
         var settings = ReadStatisticsSettings(conn);
-        var unavailable = new List<object>();
+        var unavailable = new List<UnavailableSection>();
         var missing = new List<string?>();
 
         // Below compatibility level 130 the threshold is fixed unless trace flag 2371 is on, so only
@@ -116,11 +182,17 @@ public sealed partial class SchemaReader
         var tableRows = ReadTableRows(conn, target.ObjectId);
         var statistics = ReadStatistics(conn, target.ObjectId, settings, dynamicThreshold);
 
+        // check_permissions helps only a login that lacks SELECT on the database. For one that has it,
+        // whatever hides the contents sits on the table itself, and the other notes come from DBCC: neither
+        // is anything check_permissions reports.
+        var permissionsCanHelp = false;
         var hidden = statistics.Count(s => s["contents_visible"] is false);
         if (hidden > 0)
-            missing.Add($"{hidden} of the {statistics.Count} statistics have their contents hidden: SQL Server "
-                        + "shows them only to a login that can SELECT every column they cover. SELECT on the "
-                        + "table, or db_datareader, gives access.");
+        {
+            var selectOnDatabase = ProbeAccess(conn).SelectOnDatabase;
+            permissionsCanHelp = !selectOnDatabase;
+            missing.Add(HiddenContentsNote(hidden, statistics.Count, selectOnDatabase));
+        }
 
         var result = new Dictionary<string, object?>
         {
@@ -138,24 +210,26 @@ public sealed partial class SchemaReader
 
         if (statistic is not null)
         {
-            var chosen = FindStatistic(statistics, statistic, target);
+            var chosen = FindStatistic(statistics, statistic, $"[{target.Schema}].[{target.Name}]");
             Dictionary<string, object?>? histogram = null;
             Dictionary<string, object?>? lookup = null;
 
             // Hidden contents are already announced above; an empty histogram would only repeat it wrongly.
             if (chosen["contents_visible"] is true)
+            {
                 (histogram, lookup) = ReadHistogram(conn, target, chosen, value, tableRows, unavailable);
+                if (histogram["density_vector"] is null) missing.Add(DensityVectorUnreadableNote);
+            }
 
             result["histogram"] = histogram;
             if (value is not null) result["value_lookup"] = lookup;
         }
 
-        var notes = new List<string>();
-        if (settings.AutoUpdateAsync) notes.Add(AsyncStatisticsNote);
-        if (!settings.AutoUpdate) notes.Add(AutoUpdateOffNote);
+        var notes = StatisticsPolicyNotes(settings.AutoUpdate, settings.AutoUpdateAsync).ToList();
+        if (statistics.Any(s => s["origin"] is "hypothetical_index")) notes.Add(HypotheticalIndexNote);
         if (notes.Count > 0) result["notes"] = notes;
 
-        var visibility = Visibility(missing);
+        var visibility = Visibility(missing, permissionsCanHelp);
         if (unavailable.Count > 0) visibility["unavailable"] = unavailable;
         result["visibility"] = visibility;
 
@@ -166,6 +240,10 @@ public sealed partial class SchemaReader
     /// The one table or view a caller named. Several matches across schemas fail rather than merge, and
     /// none fails saying whether the object is missing or hidden, as far as the permissions tell.
     /// </summary>
+    /// <remarks>
+    /// Only VIEW DEFINITION shows every table and view. SELECT on the database shows them too, except one
+    /// that a DENY on it or on its schema takes away, so for such a login a missing name may still exist.
+    /// </remarks>
     private TableRef ResolveTableOrView(SqlConnection conn, string table, string? schema)
     {
         var matches = new List<TableRef>();
@@ -198,10 +276,15 @@ public sealed partial class SchemaReader
         var probe = ProbeAccess(conn);
         throw new ToolInputException(
             $"No table or view named '{table}'{where} is visible to this login.",
-            probe.TablesComplete
+            probe.ViewDefinition
                 ? "The login can see every table and view, so this one does not exist. list_tables lists the ones that do."
-                : "Either it does not exist, or the login holds no permission on it and SQL Server hides it "
-                  + "without an error. list_tables lists what the login can see; " + CheckPermissionsHint,
+                : probe.SelectOnDatabase
+                    ? "Either it does not exist, or a DENY on it or on its schema hides it: the login can SELECT "
+                      + "across the database, which shows every table and view but the ones it is denied. "
+                      + "list_tables lists what the login can see; check_permissions does not report a DENY on "
+                      + "a single object."
+                    : "Either it does not exist, or the login holds no permission on it and SQL Server hides it "
+                      + "without an error. list_tables lists what the login can see; " + CheckPermissionsHint,
             null);
     }
 
@@ -244,14 +327,17 @@ public sealed partial class SchemaReader
 
         var persisted = hasPersistedSample ? "sp.persisted_sample_percent" : "CAST(NULL AS float)";
 
+        // The column names go to nvarchar(max) before they are joined: as sysname, STRING_AGG would stop at
+        // 4,000 characters, which 32 long names pass, and fail the whole listing.
         using var cmd = CreateCommand(conn, $"""
             SELECT s.stats_id,
                    s.name,
                    CASE WHEN s.auto_created = 1 THEN 'auto_created'
                         WHEN s.user_created = 1 THEN 'user_created'
+                        WHEN i.is_hypothetical = 1 THEN 'hypothetical_index'
                         WHEN i.index_id IS NOT NULL THEN 'index'
                         ELSE 'other' END AS origin,
-                   (SELECT STRING_AGG(c.name, ', ') WITHIN GROUP (ORDER BY sc.stats_column_id)
+                   (SELECT STRING_AGG(CAST(c.name AS nvarchar(max)), ', ') WITHIN GROUP (ORDER BY sc.stats_column_id)
                       FROM sys.stats_columns sc
                       JOIN sys.columns c ON c.object_id = sc.object_id AND c.column_id = sc.column_id
                      WHERE sc.object_id = s.object_id AND sc.stats_id = s.stats_id) AS columns,
@@ -297,6 +383,7 @@ public sealed partial class SchemaReader
             var modifications = GetNullable(reader, "modification_counter") as long?;
             var keyType = GetNullable(reader, "key_type") as string;
             var lastUpdated = GetNullable(reader, "last_updated");
+            var origin = reader.GetString(reader.GetOrdinal("origin"));
 
             // Incremental statistics are updated partition by partition, against thresholds this
             // table-level figure does not describe, so none is claimed for them. Nor for a statistic that
@@ -304,12 +391,14 @@ public sealed partial class SchemaReader
             long? threshold = visible && !incremental && lastUpdated is not null
                 ? AutoUpdateThreshold(unfilteredRows ?? rows ?? 0, dynamicThreshold)
                 : null;
+            var (remaining, due) = AutoUpdateCountdown(
+                threshold, modifications, settings.AutoUpdate, noRecompute, hypothetical: origin == "hypothetical_index");
 
             statistics.Add(new Dictionary<string, object?>
             {
                 ["name"] = reader.GetString(reader.GetOrdinal("name")),
                 ["stats_id"] = reader.GetInt32(reader.GetOrdinal("stats_id")),
-                ["origin"] = reader.GetString(reader.GetOrdinal("origin")),
+                ["origin"] = origin,
                 ["columns"] = GetNullable(reader, "columns"),
                 ["filter_definition"] = GetNullable(reader, "filter_definition"),
                 ["no_recompute"] = noRecompute,
@@ -326,17 +415,11 @@ public sealed partial class SchemaReader
                 ["unfiltered_rows"] = unfilteredRows,
                 ["modification_counter"] = modifications,
                 ["persisted_sample_percent"] = GetNullable(reader, "persisted_sample_percent"),
-                ["histogram_low"] = FormatHistogramKey(GetNullable(reader, "histogram_low"), keyType),
-                ["histogram_high"] = FormatHistogramKey(GetNullable(reader, "histogram_high"), keyType),
+                ["histogram_low"] = FormatHistogramKey(ReadKey(reader, reader.GetOrdinal("histogram_low")), keyType),
+                ["histogram_high"] = FormatHistogramKey(ReadKey(reader, reader.GetOrdinal("histogram_high")), keyType),
                 ["auto_update_threshold"] = threshold,
-                ["modifications_until_auto_update"] = threshold is null || modifications is null
-                    ? null
-                    : Math.Max(0, threshold.Value - modifications.Value),
-                // Due: the next compilation that loads it updates it, or with asynchronous updates queues
-                // the update. Never for NORECOMPUTE, nor with automatic updates off.
-                ["auto_update_due"] = threshold is null || modifications is null
-                    ? null
-                    : settings.AutoUpdate && !noRecompute && modifications.Value >= threshold.Value
+                ["modifications_until_auto_update"] = remaining,
+                ["auto_update_due"] = due
             });
         }
 
@@ -347,19 +430,68 @@ public sealed partial class SchemaReader
     /// The modification count at which a statistic is due for an automatic update, by the documented rule:
     /// 500 when the table had 500 rows or fewer; otherwise 500 + 20% of the rows, or, with the dynamic
     /// threshold (compatibility level 130 and later, or trace flag 2371), the smaller of that and
-    /// SQRT(1000 * rows).
+    /// SQRT(1000 * rows). SQL Server updates once the modifications reach the whole part of that figure:
+    /// at 4,472 for 20,000 rows, whose dynamic threshold is 4,472.1.
     /// </summary>
     internal static long AutoUpdateThreshold(long rows, bool dynamic)
     {
         if (rows <= 500) return 500;
 
-        var proportional = 500 + 0.20 * rows;
+        var proportional = 500 + rows / 5.0;
         var threshold = dynamic ? Math.Min(proportional, Math.Sqrt(1000.0 * rows)) : proportional;
-        return (long)Math.Ceiling(threshold);
+        return (long)Math.Floor(threshold);
     }
 
-    private static Dictionary<string, object?> FindStatistic(
-        List<Dictionary<string, object?>> statistics, string statistic, TableRef target)
+    /// <summary>
+    /// How many modifications a statistic has left before it is due for an automatic update, and whether it
+    /// already is: due, the next compilation that loads it updates it, or with asynchronous updates queues
+    /// the update. Where no automatic update can come (NORECOMPUTE, AUTO_UPDATE_STATISTICS OFF, or the
+    /// statistic of a hypothetical index, which no compilation loads), nothing is counted down and the
+    /// statistic is never due.
+    /// </summary>
+    internal static (long? Remaining, bool? Due) AutoUpdateCountdown(
+        long? threshold, long? modifications, bool autoUpdate, bool noRecompute, bool hypothetical)
+    {
+        if (threshold is null || modifications is null) return (null, null);
+        if (!autoUpdate || noRecompute || hypothetical) return (null, false);
+        return (Math.Max(0, threshold.Value - modifications.Value), modifications.Value >= threshold.Value);
+    }
+
+    /// <summary>
+    /// What the database's automatic-update options mean for its statistics. AUTO_UPDATE_STATISTICS_ASYNC
+    /// only changes how an automatic update runs, so with automatic updates off it has nothing to act on.
+    /// </summary>
+    internal static IEnumerable<string> StatisticsPolicyNotes(bool autoUpdate, bool autoUpdateAsync)
+    {
+        if (!autoUpdate)
+            yield return autoUpdateAsync
+                ? AutoUpdateOffNote + " AUTO_UPDATE_STATISTICS_ASYNC is ON, but has nothing to act on while it is."
+                : AutoUpdateOffNote;
+        else if (autoUpdateAsync)
+            yield return AsyncStatisticsNote;
+    }
+
+    /// <summary>
+    /// Why some statistics have their contents hidden, and what would show them. A login that can SELECT
+    /// across the database already holds what a grant would give, so for it the cause is on the table
+    /// itself, where check_permissions does not look.
+    /// </summary>
+    private static string HiddenContentsNote(int hidden, int total, bool selectOnDatabase) =>
+        $"{hidden} of the {total} statistics have their contents hidden: SQL Server shows them only to a login "
+        + "that can SELECT every column they cover and the columns of their filter, and hides them all the same "
+        + "behind a row-level security policy on the table or a masked column the login cannot UNMASK. "
+        + (selectOnDatabase
+            ? "This login can SELECT across the database, so a DENY on the table, on its schema or on those "
+              + "columns is the other cause; check_permissions reports none of these."
+            : "SELECT on the table, or db_datareader, gives access.");
+
+    /// <summary>
+    /// The statistic a caller named: the one of that exact name, or else the only one whose name differs
+    /// from it in case alone. Under a case-sensitive collation several can, and then none is guessed.
+    /// </summary>
+    /// <param name="table">The table, as [schema].[name], for the error message.</param>
+    internal static Dictionary<string, object?> FindStatistic(
+        List<Dictionary<string, object?>> statistics, string statistic, string table)
     {
         var exact = statistics.FirstOrDefault(s => string.Equals((string)s["name"]!, statistic, StringComparison.Ordinal));
         if (exact is not null) return exact;
@@ -367,9 +499,19 @@ public sealed partial class SchemaReader
         var loose = statistics.Where(s => string.Equals((string)s["name"]!, statistic, StringComparison.OrdinalIgnoreCase)).ToList();
         if (loose.Count == 1) return loose[0];
 
+        if (loose.Count > 1)
+        {
+            var alike = loose.Select(s => (string)s["name"]!).ToList();
+            throw new ToolInputException(
+                $"{table} has no statistic named exactly '{statistic}', but {alike.Count} whose names differ from it "
+                + $"only in case: {string.Join(", ", alike)}.",
+                "The database's collation tells them apart by case, so pass the name exactly as listed.",
+                new { statistic = alike[0] });
+        }
+
         var names = statistics.Select(s => (string)s["name"]!).ToList();
         throw new ToolInputException(
-            $"[{target.Schema}].[{target.Name}] has no statistic named '{statistic}'.",
+            $"{table} has no statistic named '{statistic}'.",
             names.Count == 0
                 ? "The table has no statistics at all."
                 : $"Its statistics are: {string.Join(", ", names)}.",
@@ -381,12 +523,13 @@ public sealed partial class SchemaReader
     /// </summary>
     private (Dictionary<string, object?> Histogram, Dictionary<string, object?>? Lookup) ReadHistogram(
         SqlConnection conn, TableRef target, Dictionary<string, object?> chosen, string? value, long? tableRows,
-        List<object> unavailable)
+        List<UnavailableSection> unavailable)
     {
         var statsId = (int)chosen["stats_id"]!;
         var statisticName = (string)chosen["name"]!;
 
         string? leadingColumn = null, baseType = null, collation = null, declaration = null;
+        byte scale = 0;
         using (var cmd = CreateCommand(conn, """
             SELECT TOP (1) c.name, TYPE_NAME(c.system_type_id), c.max_length, c.precision, c.scale, c.collation_name
             FROM sys.stats_columns sc
@@ -402,45 +545,81 @@ public sealed partial class SchemaReader
             {
                 leadingColumn = reader.GetString(0);
                 baseType = reader.IsDBNull(1) ? null : reader.GetString(1);
+                scale = reader.GetByte(4);
                 collation = reader.IsDBNull(5) ? null : reader.GetString(5);
                 if (baseType is not null)
-                    declaration = SqlTypeFormatter.Format(baseType, reader.GetInt16(2), reader.GetByte(3), reader.GetByte(4));
+                    declaration = SqlTypeFormatter.Format(baseType, reader.GetInt16(2), reader.GetByte(3), scale);
             }
         }
 
+        KeyComparison? comparison = null;
         if (value is not null)
-            CheckValueConverts(conn, value, leadingColumn, baseType, declaration);
+        {
+            comparison = baseType is null || declaration is null ? null : CompareAs(baseType, declaration, scale, collation);
+            if (comparison is null)
+                throw new ToolInputException(
+                    $"A value cannot be looked up in this histogram: its first column{(leadingColumn is null ? "" : $", {leadingColumn},")} "
+                    + $"is of type {baseType ?? "unknown"}, which this tool does not compare.",
+                    "Call without 'value' to read the histogram steps themselves.",
+                    null);
+            ConvertValue(conn, value, leadingColumn, comparison);
+        }
 
-        var steps = ReadHistogramSteps(conn, target.ObjectId, statsId, value, baseType, declaration, collation);
+        var steps = ReadHistogramSteps(conn, target.ObjectId, statsId, value, comparison);
+        // sys.dm_db_stats_histogram returns no row for a histogram whose only step is NULL, the one a
+        // statistic gets when every row it saw had NULL in its first column; sys.dm_db_stats_properties
+        // counts that step, and DBCC SHOW_STATISTICS shows it holding all the rows. It is put back as DBCC
+        // shows it, so that the histogram agrees with the listing.
+        if (steps.Count == 0 && chosen["steps"] is 1 && chosen["rows"] is long nullRows)
+            steps.Add(new HistogramStep(1, null, null, 0.0, (double)nullRows, 0, 1.0, null));
         var lookup = value is null ? null : LocateValue(value, steps, chosen["modification_counter"]);
         var (from, to) = StepWindow(steps, lookup);
+
+        // A filtered statistic's density is measured over the rows its filter keeps, which
+        // dm_db_stats_properties reports as its rows; the table's count would multiply it by rows it never saw.
+        var densityRows = chosen["filter_definition"] is null ? tableRows : chosen["rows"] as long?;
 
         var histogram = new Dictionary<string, object?>
         {
             ["statistic"] = statisticName,
             ["leading_column"] = leadingColumn,
-            ["type_declaration"] = declaration,
-            ["step_count"] = steps.Count,
-            ["steps_shown"] = from == 0 && to == steps.Count - 1
-                ? "all"
-                : $"steps {steps[from].Step} to {steps[to].Step} of {steps.Count}, around the value; call without "
-                  + "'value' for every step",
-            // A histogram runs to 200 steps; as rows of values under one header it costs a third of what
-            // the same steps cost as objects.
-            ["step_columns"] = HistogramStepColumns,
-            ["steps"] = steps.Skip(from).Take(to - from + 1).Select(s => new object?[]
-            {
-                s.Step, FormatHistogramKey(s.Key, s.KeyType), RoundEstimate(s.RangeRows), RoundEstimate(s.EqualRows),
-                s.DistinctRangeRows, RoundEstimate(s.AverageRangeRows)
-            }).ToList(),
-            ["density_vector"] = TryReadDensityVector(conn, target, statisticName, tableRows, unavailable)
+            ["type_declaration"] = declaration
         };
+        if (KeyTruncationNote(baseType, declaration) is { } truncation) histogram["key_truncation"] = truncation;
+        histogram["step_count"] = steps.Count;
+        histogram["steps_shown"] = from == 0 && to == steps.Count - 1
+            ? "all"
+            : $"steps {steps[from].Step} to {steps[to].Step} of {steps.Count}, around the value; call without "
+              + "'value' for every step";
+        // A histogram runs to 200 steps; as rows of values under one header it costs a third of what
+        // the same steps cost as objects.
+        histogram["step_columns"] = HistogramStepColumns;
+        histogram["steps"] = steps.Skip(from).Take(to - from + 1).Select(s => new object?[]
+        {
+            s.Step, FormatHistogramKey(s.Key, s.KeyType), RoundEstimate(s.RangeRows), RoundEstimate(s.EqualRows),
+            s.DistinctRangeRows, RoundEstimate(s.AverageRangeRows)
+        }).ToList();
+        histogram["density_vector"] = TryReadDensityVector(conn, target, statisticName, densityRows, unavailable);
 
         return (histogram, lookup);
     }
 
     private static readonly string[] HistogramStepColumns =
         ["step", "range_high_key", "range_rows", "equal_rows", "distinct_range_rows", "average_range_rows"];
+
+    /// <summary>
+    /// What SQL Server keeps of a (max) value as a histogram key: 200 bytes of varchar(max) and
+    /// varbinary(max), 200 characters of nvarchar(max). Null for every other type, whose keys are whole.
+    /// </summary>
+    private static string? KeyTruncationNote(string? baseType, string? declaration)
+    {
+        if (baseType is null || declaration is null || !declaration.EndsWith("(max)", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        var kept = baseType.Equals("nvarchar", StringComparison.OrdinalIgnoreCase) ? "200 characters" : "200 bytes";
+        return $"SQL Server keeps only the first {kept} of a {declaration} value as a histogram key, so a key can "
+               + $"stand for longer values that begin with it; a value is looked up by its first {kept} as well.";
+    }
 
     /// <summary>
     /// Which steps to return: every one without a value; with one, the few around where it fell, since the
@@ -471,52 +650,208 @@ public sealed partial class SchemaReader
     private static object RoundEstimate(object value) =>
         value is float or double ? Math.Round(Convert.ToDouble(value, CultureInfo.InvariantCulture), 2) : value;
 
-    private void CheckValueConverts(SqlConnection conn, string value, string? column, string? baseType, string? declaration)
+    /// <summary>
+    /// The comparison for a statistic whose first column is of the given type, or null for a type this tool
+    /// does not compare, such as sql_variant or the CLR types.
+    /// </summary>
+    private static KeyComparison? CompareAs(string baseType, string declaration, byte scale, string? collation)
     {
-        if (baseType is null || declaration is null || !ComparableKeyTypes.Contains(baseType))
+        if (!KeyFamilies.TryGetValue(baseType, out var family)) return null;
+
+        var max = declaration.EndsWith("(max)", StringComparison.OrdinalIgnoreCase);
+        var typed = $"TRY_CONVERT({declaration}, @value)";
+        var key = $"CAST(h.range_high_key AS {declaration})";
+        string? unchanged = null;
+        var echo = "v.typed";
+        var prefixBytes = 0;
+
+        switch (family)
+        {
+            case KeyFamily.Text:
+                // The collation goes on while the value is still Unicode, so that the conversion to varchar
+                // takes the column's code page: under the database's, the characters it lacks become '?'.
+                // A key cast straight from sql_variant to varchar loses them the same way, so it goes through
+                // nvarchar first. Converted back, the value must be what the caller wrote: one cut to the
+                // column's length, or stripped of characters, is a value no row can hold.
+                var collate = collation is not null && CollationPattern.IsMatch(collation) ? $" COLLATE {collation}" : "";
+                var unicode = baseType.StartsWith("n", StringComparison.OrdinalIgnoreCase);
+                typed = $"TRY_CONVERT({declaration}, @value{collate})";
+                key = $"CAST(CAST(h.range_high_key AS nvarchar(max)){collate} AS {declaration})";
+                unchanged = "CAST(v.typed AS nvarchar(max)) COLLATE Latin1_General_100_BIN2 = @value COLLATE Latin1_General_100_BIN2";
+                if (max)
+                {
+                    echo = unicode ? "CAST(v.typed AS nvarchar(4000))" : "CAST(v.typed AS varchar(8000))";
+                    prefixBytes = unicode ? 400 : 200;
+                }
+                break;
+
+            case KeyFamily.Binary:
+                // Style 1 reads the 0x hexadecimal the histogram shows; without it, the bytes of the text
+                // itself would be compared.
+                typed = $"TRY_CONVERT({declaration}, @value, 1)";
+                unchanged = "CAST(v.typed AS varbinary(max)) = TRY_CONVERT(varbinary(max), @value, 1)";
+                if (max)
+                {
+                    echo = "CAST(v.typed AS varbinary(8000))";
+                    prefixBytes = 200;
+                }
+                break;
+
+            case KeyFamily.Temporal:
+                var wide = TemporalWideTypes[baseType];
+                unchanged = $"CAST(v.typed AS {wide}) = TRY_CONVERT({wide}, @value)";
+                break;
+        }
+
+        return new KeyComparison(family, baseType, declaration, scale, typed, key, unchanged, echo, prefixBytes);
+    }
+
+    /// <summary>
+    /// The converted value as a histogram key would hold it: whole, or for a (max) column only the bytes SQL
+    /// Server keeps of a key, cut where LEFT cuts characters so that none is split.
+    /// </summary>
+    private static string Prefixed(KeyComparison comparison, string value) => comparison.PrefixBytes switch
+    {
+        0 => value,
+        var bytes when comparison.Family == KeyFamily.Binary => $"SUBSTRING({value}, 1, {bytes})",
+        var bytes => $"LEFT({value}, (SELECT MAX(n) FROM {TallyTo200} WHERE DATALENGTH(LEFT({value}, n)) <= {bytes}))"
+    };
+
+    /// <summary>
+    /// Converts the caller's value to the column's type, and refuses one that does not convert or that the
+    /// conversion changes: text cut to the column's length or stripped of characters its code page lacks,
+    /// a number rounded to the column's scale, a time moved to the minute. Looked up, the changed value would
+    /// answer for another one.
+    /// </summary>
+    private void ConvertValue(SqlConnection conn, string value, string? column, KeyComparison comparison)
+    {
+        var where = column is null ? "its first column" : $"column {column}";
+
+        // Only text holds a blank, as the empty string that spaces compare equal to. SQL Server reads a
+        // blank as 0 for numbers and bit, and as 1900-01-01 for dates and times, rather than refuse it.
+        if (string.IsNullOrWhiteSpace(value) && comparison.Family != KeyFamily.Text)
             throw new ToolInputException(
-                $"A value cannot be looked up in this histogram: its first column{(column is null ? "" : $", {column},")} "
-                + $"is of type {baseType ?? "unknown"}, which this tool does not compare.",
-                "Call without 'value' to read the histogram steps themselves.",
+                $"'value' is blank, and {comparison.Declaration}, the type of {where}, has no blank value.",
+                ConversionHint(comparison),
                 null);
 
-        // The declaration is composed from the catalog, never from the caller; the value goes as a parameter.
         // DATEFORMAT ymd keeps an ISO date such as 2026-11-27 from being read as year-day-month under
         // languages that default to dmy, which datetime and smalldatetime would otherwise honour.
         using var cmd = CreateCommand(conn, $"""
             SET DATEFORMAT ymd;
-            SELECT CASE WHEN TRY_CONVERT({declaration}, @value) IS NULL THEN 0 ELSE 1 END;
+            SELECT CAST({comparison.Echo} AS sql_variant) AS typed,
+                   CASE WHEN {comparison.Unchanged ?? "1 = 1"} THEN 1 ELSE 0 END AS unchanged
+            FROM (SELECT {comparison.Typed} AS typed) v;
             """);
-        cmd.Parameters.Add(new SqlParameter("@value", System.Data.SqlDbType.NVarChar, 4000) { Value = value });
-        if (Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 1) return;
+        cmd.Parameters.Add(ValueParameter(value));
 
+        object? typed;
+        bool unchanged;
+        using (var reader = cmd.ExecuteReader())
+        {
+            reader.Read();
+            typed = ReadKey(reader, 0);
+            unchanged = reader.GetInt32(1) == 1;
+        }
+
+        if (typed is null)
+            throw new ToolInputException(
+                $"'{value}' cannot be converted to {comparison.Declaration}, the type of {where}.",
+                ConversionHint(comparison),
+                null);
+
+        if (unchanged && KeepsValue(comparison, value)) return;
+
+        var converted = FormatHistogramKey(typed, comparison.BaseType) ?? "";
         throw new ToolInputException(
-            $"'{value}' cannot be converted to {declaration}, the type of column {column}.",
-            "Write the value as SQL Server reads that type: dates and times in ISO 8601, such as '2026-11-27' "
-            + "or '2026-11-27T14:30:00', and numbers with a dot for decimals.",
+            $"'{value}' changes when converted to {comparison.Declaration}, the type of {where}: SQL Server reads "
+            + $"it as '{Shorten(converted)}', so the histogram would be searched for another value.",
+            ChangeHint(comparison, converted),
             null);
     }
 
-    private List<HistogramStep> ReadHistogramSteps(
-        SqlConnection conn, int objectId, int statsId, string? value, string? baseType, string? declaration, string? collation)
+    /// <summary>
+    /// The checks SQL Server cannot make by comparing: that a number is written plainly, with no more
+    /// decimals than the type keeps (money reads '12,50' as 1250, and a decimal(38, s) leaves no wider
+    /// decimal to compare with); that a bit is 0 or 1, since every other number reads as 1; that a
+    /// uniqueidentifier ends where its 36 characters do, since SQL Server ignores what follows them.
+    /// </summary>
+    private static bool KeepsValue(KeyComparison comparison, string value)
     {
-        var compare = value is not null && declaration is not null;
-        var collate = compare && baseType is not null && CharacterTypes.Contains(baseType)
-                      && collation is not null && CollationPattern.IsMatch(collation)
-            ? $" COLLATE {collation}"
-            : "";
+        var text = value.Trim();
+        return comparison.Family switch
+        {
+            KeyFamily.ExactNumber => PlainNumber.Match(text) is { Success: true } number
+                                     && number.Groups["fraction"].Value.TrimEnd('0').Length <= comparison.Scale,
+            KeyFamily.Bit => text is "0" or "1"
+                             || text.Equals("true", StringComparison.OrdinalIgnoreCase)
+                             || text.Equals("false", StringComparison.OrdinalIgnoreCase),
+            KeyFamily.Guid => Guid.TryParseExact(text, "D", out _) || Guid.TryParseExact(text, "B", out _),
+            _ => true
+        };
+    }
 
-        var prelude = compare
-            ? $"SET DATEFORMAT ymd; DECLARE @typed {declaration} = TRY_CONVERT({declaration}, @value);"
-            : "";
-        var comparison = compare
-            ? $"""
+    private static string ConversionHint(KeyComparison comparison) => comparison.Family switch
+    {
+        KeyFamily.Binary =>
+            "Write binary values in hexadecimal with the 0x prefix, the way the histogram shows its keys, such as '0xAB01'.",
+        KeyFamily.Temporal =>
+            "Write dates and times in ISO 8601, such as '2026-11-27' or '2026-11-27T14:30:00'.",
+        KeyFamily.ExactNumber or KeyFamily.ApproximateNumber =>
+            "Write numbers with a dot for decimals and no thousands separator, such as '1234.5'.",
+        KeyFamily.Bit => "Write a bit as 0 or 1.",
+        KeyFamily.Guid =>
+            "Write a uniqueidentifier as 32 hexadecimal digits in groups of 8-4-4-4-12, such as "
+            + "'6F9619FF-8B86-D011-B42D-00C04FC964FF'.",
+        _ => "Write the value the way the histogram shows its keys."
+    };
+
+    private static string ChangeHint(KeyComparison comparison, string converted) => comparison.Family switch
+    {
+        KeyFamily.Text =>
+            $"No row can hold it as written: it is longer than {comparison.Declaration} allows, or has characters "
+            + "the column's collation cannot store.",
+        KeyFamily.Binary => $"No row can hold it as written: it is longer than {comparison.Declaration} allows.",
+        KeyFamily.ExactNumber =>
+            "Write numbers with digits and a dot for decimals, without thousands separators or a currency sign, and "
+            + (comparison.Scale == 0 ? "with no decimal places" : $"with at most {comparison.Scale} decimal places")
+            + $", all that {comparison.Declaration} keeps.",
+        KeyFamily.Bit => "Write a bit as 0 or 1: SQL Server reads every other number as 1.",
+        KeyFamily.Guid =>
+            "Write the 36 characters of the uniqueidentifier and nothing after them, which SQL Server ignores.",
+        _ => $"{comparison.Declaration} cannot hold the value as written; to look up what it holds instead, pass "
+             + $"'{Shorten(converted)}'."
+    };
+
+    private static string Shorten(string text) => text.Length <= 100 ? text : text[..100] + "...";
+
+    /// <summary>
+    /// The caller's value as nvarchar(max): a fixed size would cut a longer value without a word, and the
+    /// conversion would then be checked against the cut one.
+    /// </summary>
+    private static SqlParameter ValueParameter(string value) =>
+        new("@value", SqlDbType.NVarChar, -1) { Value = value };
+
+    /// <summary>
+    /// Every step of the histogram; with a value, each step also says how its key compares with the value:
+    /// 0 equal, 1 above, -1 below.
+    /// </summary>
+    private List<HistogramStep> ReadHistogramSteps(
+        SqlConnection conn, int objectId, int statsId, string? value, KeyComparison? comparison)
+    {
+        if (value is null) comparison = null;
+        var prelude = comparison is null ? "" : "SET DATEFORMAT ymd;";
+        var converted = comparison is null
+            ? ""
+            : $"CROSS JOIN (SELECT {Prefixed(comparison, "t.typed")} AS typed FROM (SELECT {comparison.Typed} AS typed) t) v";
+        var compared = comparison is null
+            ? "CAST(NULL AS int)"
+            : $"""
               CASE WHEN h.range_high_key IS NULL THEN NULL
-                   WHEN CAST(h.range_high_key AS {declaration}){collate} = @typed{collate} THEN 0
-                   WHEN CAST(h.range_high_key AS {declaration}){collate} > @typed{collate} THEN 1
+                   WHEN {comparison.Key} = v.typed THEN 0
+                   WHEN {comparison.Key} > v.typed THEN 1
                    ELSE -1 END
-              """
-            : "CAST(NULL AS int)";
+              """;
 
         using var cmd = CreateCommand(conn, $"""
             {prelude}
@@ -527,14 +862,14 @@ public sealed partial class SchemaReader
                    h.equal_rows,
                    h.distinct_range_rows,
                    h.average_range_rows,
-                   {comparison} AS compared_to_value
+                   {compared} AS compared_to_value
             FROM sys.dm_db_stats_histogram(@objectId, @statsId) h
+            {converted}
             ORDER BY h.step_number;
             """);
         cmd.Parameters.AddWithValue("@objectId", objectId);
         cmd.Parameters.AddWithValue("@statsId", statsId);
-        if (compare)
-            cmd.Parameters.Add(new SqlParameter("@value", System.Data.SqlDbType.NVarChar, 4000) { Value = value });
+        if (comparison is not null) cmd.Parameters.Add(ValueParameter(value!));
 
         var steps = new List<HistogramStep>();
         using var reader = cmd.ExecuteReader();
@@ -542,7 +877,7 @@ public sealed partial class SchemaReader
         {
             steps.Add(new HistogramStep(
                 reader.GetInt32(0),
-                reader.IsDBNull(1) ? null : reader.GetValue(1),
+                ReadKey(reader, 1),
                 reader.IsDBNull(2) ? null : reader.GetString(2),
                 reader.GetValue(3),
                 reader.GetValue(4),
@@ -627,10 +962,15 @@ public sealed partial class SchemaReader
 
     /// <summary>
     /// The density vector, through DBCC SHOW_STATISTICS, which is read-only and needs the same permission
-    /// as the statistics functions but is not a SELECT. Null, and listed as unavailable, when it fails.
+    /// as the statistics functions but is not a SELECT. Null, and listed as unavailable, when it fails; an
+    /// error that closed the connection fails the call.
     /// </summary>
+    /// <param name="rows">
+    /// The rows the density was measured over: the table's current row count, or for a filtered statistic
+    /// the rows its filter kept when it was last updated.
+    /// </param>
     private List<Dictionary<string, object?>>? TryReadDensityVector(
-        SqlConnection conn, TableRef target, string statistic, long? tableRows, List<object> unavailable)
+        SqlConnection conn, TableRef target, string statistic, long? rows, List<UnavailableSection> unavailable)
     {
         // Both names come from the catalog; they are quoted all the same, and the table name is a literal.
         var tableLiteral = $"{QuoteName(target.Schema)}.{QuoteName(target.Name)}".Replace("'", "''");
@@ -649,17 +989,28 @@ public sealed partial class SchemaReader
                     ["all_density"] = density,
                     ["average_length"] = RoundEstimate(Convert.ToDouble(reader.GetValue(1), CultureInfo.InvariantCulture)),
                     // What the optimizer estimates for an equality it cannot see the value of, such as one on
-                    // a local variable: the density times the table's current row count.
-                    ["average_rows_per_value"] = tableRows is null ? null : Math.Round(density * tableRows.Value, 2)
+                    // a local variable: the density times the rows it was measured over.
+                    ["average_rows_per_value"] = rows is null ? null : Math.Round(density * rows.Value, 2)
                 });
             }
             return vector;
         }
-        catch (SqlException ex)
+        catch (SqlException ex) when (conn.State == ConnectionState.Open)
         {
-            unavailable.Add(new { section = "density_vector", error_number = ex.Number, error = ex.Message });
+            unavailable.Add(UnavailableSection.From("density_vector", ex));
             return null;
         }
+    }
+
+    /// <summary>
+    /// A histogram key, which SQL Server returns as sql_variant. A decimal key stays SqlDecimal, which holds
+    /// all 38 digits: GetValue would make it a System.Decimal, whose 28 or 29 digits throw OverflowException
+    /// for a decimal(38, 0) from 2^96 up, or for one with more than 28 decimal places.
+    /// </summary>
+    private static object? ReadKey(SqlDataReader reader, int ordinal)
+    {
+        if (reader.IsDBNull(ordinal)) return null;
+        return reader.GetSqlValue(ordinal) is SqlDecimal number ? number : reader.GetValue(ordinal);
     }
 
     /// <summary>
@@ -678,6 +1029,8 @@ public sealed partial class SchemaReader
         byte[] bytes => "0x" + Convert.ToHexString(bytes),
         double f => f.ToString("R", CultureInfo.InvariantCulture),
         float f => f.ToString("R", CultureInfo.InvariantCulture),
+        // SqlDecimal writes its digits with a dot whatever the culture.
+        SqlDecimal number => number.ToString(),
         IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
         _ => value.ToString()
     };
