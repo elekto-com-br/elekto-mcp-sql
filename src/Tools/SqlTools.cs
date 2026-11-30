@@ -386,8 +386,11 @@ public sealed class SqlTools
     [Description(
         "Reports index health by schema: duplicate index candidates, unused indexes, missing-index " +
         "suggestions, and hypothetical indexes, which the Database Engine Tuning Advisor leaves behind and " +
-        "no query uses. Use it when reviewing indexing or slow queries; for one table's indexes use " +
-        "get_table_schema. Unused and missing indexes come from server DMVs, which reset when SQL " +
+        "no query uses. Two B-tree indexes are duplicates with the same keys in the same order, in the same " +
+        "directions or all reversed, the same included columns in any order and the same filter; each pair " +
+        "says whether each index is unique and whether it is clustered, and indexes behind primary keys and " +
+        "unique constraints are not compared. Use it when reviewing indexing or slow queries; for one " +
+        "table's indexes use get_table_schema. Unused and missing indexes come from server DMVs, which reset when SQL " +
         "Server restarts; without VIEW SERVER STATE they come back null and 'visibility.unavailable' " +
         "says why, while duplicates and hypothetical indexes are still reported.")]
     public string get_index_health(

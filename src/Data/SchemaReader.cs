@@ -490,9 +490,11 @@ public sealed partial class SchemaReader
                    -- One ordering serves both aggregates: SQL Server rejects incompatible orderings
                    -- in the same scope. Key columns carry key_ordinal 1..n, included columns carry 0
                    -- and fall through to index_column_id, so each list comes out in its own order.
-                   STRING_AGG(CASE WHEN ic.is_included_column = 0 THEN c.name END, ', ')
+                   -- The names go to nvarchar(max) first: as sysname, STRING_AGG stops at 4,000
+                   -- characters, which a long list of included columns passes.
+                   STRING_AGG(CASE WHEN ic.is_included_column = 0 THEN CAST(c.name AS nvarchar(max)) END, ', ')
                        WITHIN GROUP (ORDER BY ic.key_ordinal, ic.index_column_id) AS key_columns,
-                   STRING_AGG(CASE WHEN ic.is_included_column = 1 THEN c.name END, ', ')
+                   STRING_AGG(CASE WHEN ic.is_included_column = 1 THEN CAST(c.name AS nvarchar(max)) END, ', ')
                        WITHIN GROUP (ORDER BY ic.key_ordinal, ic.index_column_id) AS included_columns,
                    i.filter_definition,
                    -- Declared width of the key, which is what the 900-byte clustered / 1700-byte
@@ -1052,6 +1054,14 @@ public sealed partial class SchemaReader
         using var conn = OpenConnection();
         var unavailable = new List<object>();
 
+        // Two indexes are duplicates when each serves the queries the other does: B-trees on one table
+        // with the same keys in the same order, in the same directions or all reversed (a backward scan
+        // reads one in the other's order), the same included columns in any order, and the same filter.
+        // XML, spatial and columnstore indexes are not compared: a secondary XML index has the column of
+        // its primary, which cannot be dropped without it. Each pair says which index is unique, since
+        // that one enforces a rule, and which is clustered. The names go to nvarchar(max) before they
+        // are joined: as sysname, STRING_AGG stops at 4,000 characters, which a long list of included
+        // columns passes, and the whole call would fail.
         using var duplicateCmd = CreateCommand(conn, """
             WITH idx AS (
                 SELECT
@@ -1059,19 +1069,36 @@ public sealed partial class SchemaReader
                     t.name AS table_name,
                     i.name AS index_name,
                     i.index_id,
-                    STRING_AGG(CASE WHEN ic.is_included_column = 0 THEN c.name END, ',') AS key_cols,
-                    STRING_AGG(CASE WHEN ic.is_included_column = 1 THEN c.name END, ',') AS include_cols
+                    i.type_desc,
+                    i.is_unique,
+                    i.filter_definition,
+                    -- One ordering serves every aggregate, as SQL Server requires: the keys by position,
+                    -- then the included columns, whose key_ordinal is 0, by name.
+                    STRING_AGG(CASE WHEN ic.is_included_column = 0 THEN CAST(c.name AS nvarchar(max)) END, ',')
+                        WITHIN GROUP (ORDER BY ic.key_ordinal, c.name) AS key_cols,
+                    STRING_AGG(CASE WHEN ic.is_included_column = 1 THEN CAST(c.name AS nvarchar(max)) END, ',')
+                        WITHIN GROUP (ORDER BY ic.key_ordinal, c.name) AS include_cols,
+                    STRING_AGG(CASE WHEN ic.is_included_column = 0
+                                    THEN CAST(QUOTENAME(c.name) AS nvarchar(max))
+                                         + CASE WHEN ic.is_descending_key = 1 THEN N' DESC' ELSE N' ASC' END END, ',')
+                        WITHIN GROUP (ORDER BY ic.key_ordinal, c.name) AS key_order,
+                    STRING_AGG(CASE WHEN ic.is_included_column = 0
+                                    THEN CAST(QUOTENAME(c.name) AS nvarchar(max))
+                                         + CASE WHEN ic.is_descending_key = 1 THEN N' ASC' ELSE N' DESC' END END, ',')
+                        WITHIN GROUP (ORDER BY ic.key_ordinal, c.name) AS key_order_reversed,
+                    STRING_AGG(CASE WHEN ic.is_included_column = 1 THEN CAST(QUOTENAME(c.name) AS nvarchar(max)) END, ',')
+                        WITHIN GROUP (ORDER BY ic.key_ordinal, c.name) AS include_set
                 FROM sys.tables t
                 JOIN sys.schemas s ON s.schema_id = t.schema_id
                 JOIN sys.indexes i ON i.object_id = t.object_id
                 JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
                 JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
-                WHERE i.type > 0
+                WHERE i.type IN (1, 2)
                   AND i.is_hypothetical = 0
                   AND i.is_primary_key = 0
                   AND i.is_unique_constraint = 0
                   AND (@schema IS NULL OR s.name = @schema)
-                GROUP BY s.name, t.name, i.name, i.index_id
+                GROUP BY s.name, t.name, i.name, i.index_id, i.type_desc, i.is_unique, i.filter_definition
             )
             SELECT
                 a.schema_name,
@@ -1079,14 +1106,21 @@ public sealed partial class SchemaReader
                 a.index_name AS index_a,
                 b.index_name AS index_b,
                 a.key_cols,
-                a.include_cols
+                a.include_cols,
+                a.filter_definition,
+                a.type_desc AS index_a_type,
+                b.type_desc AS index_b_type,
+                a.is_unique AS index_a_is_unique,
+                b.is_unique AS index_b_is_unique
             FROM idx a
             JOIN idx b
               ON a.schema_name = b.schema_name
              AND a.table_name = b.table_name
              AND a.index_id < b.index_id
-             AND ISNULL(a.key_cols, '') = ISNULL(b.key_cols, '')
-             AND ISNULL(a.include_cols, '') = ISNULL(b.include_cols, '')
+             AND (a.key_order = b.key_order OR a.key_order = b.key_order_reversed)
+             AND ISNULL(a.include_set, N'') = ISNULL(b.include_set, N'')
+             AND ISNULL(a.filter_definition, N'') COLLATE Latin1_General_BIN2
+                 = ISNULL(b.filter_definition, N'') COLLATE Latin1_General_BIN2
             ORDER BY a.schema_name, a.table_name, a.index_name;
             """);
         duplicateCmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
@@ -1098,9 +1132,9 @@ public sealed partial class SchemaReader
                 s.name AS schema_name,
                 t.name AS table_name,
                 i.name AS index_name,
-                STRING_AGG(CASE WHEN ic.is_included_column = 0 THEN c.name END, ',')
+                STRING_AGG(CASE WHEN ic.is_included_column = 0 THEN CAST(c.name AS nvarchar(max)) END, ',')
                     WITHIN GROUP (ORDER BY ic.key_ordinal, ic.index_column_id) AS key_cols,
-                STRING_AGG(CASE WHEN ic.is_included_column = 1 THEN c.name END, ',')
+                STRING_AGG(CASE WHEN ic.is_included_column = 1 THEN CAST(c.name AS nvarchar(max)) END, ',')
                     WITHIN GROUP (ORDER BY ic.key_ordinal, ic.index_column_id) AS include_cols
             FROM sys.tables t
             JOIN sys.schemas s ON s.schema_id = t.schema_id

@@ -10,16 +10,21 @@ using Microsoft.Data.SqlClient;
 namespace Elekto.Mcp.Sql.Tests;
 
 /// <summary>
-/// Row counts, sizes and hypothetical indexes, on objects added to the test database: a table of 1,000
-/// rows with a LOB column and two nonclustered indexes, alone in its schema, and a hypothetical index on
-/// financeiro.Posicao with the same key as two real ones. The LOB column gives the clustered index a
-/// second allocation unit, which used to count each row twice.
+/// Row counts, sizes, hypothetical and duplicate indexes, on objects added to the test database: a table
+/// of 1,000 rows with a LOB column and two nonclustered indexes, alone in its schema; a hypothetical index
+/// on financeiro.Posicao with the same key as two real ones; and, in the schema pairs, indexes that are
+/// duplicates and indexes that only look alike. The LOB column gives the clustered index a second
+/// allocation unit, which used to count each row twice.
 /// </summary>
 [TestFixture]
 public class IndexMetadataSchemaReaderTests
 {
     private const int NoteRows = 1_000;
     private const string Hypothetical = "IX_Posicao_Instrumento_Hypothetical";
+
+    /// <summary>36 column names of 120 characters: past 4,000 characters once joined.</summary>
+    private static readonly string[] WideColumns =
+        Enumerable.Range(1, 36).Select(i => $"W{i:D2}{new string('w', 117)}").ToArray();
 
     private static TestDatabase _db = null!;
 
@@ -49,6 +54,42 @@ public class IndexMetadataSchemaReaderTests
         Execute(conn, "CREATE INDEX IX_Notes_Topic ON sizes.Notes (Topic);");
         Execute(conn, "CREATE INDEX IX_Notes_TopicNote ON sizes.Notes (Topic, NoteId);");
         Execute(conn, $"CREATE INDEX {Hypothetical} ON financeiro.Posicao (InstrumentoId) WITH STATISTICS_ONLY = -1;");
+
+        Execute(conn, "CREATE SCHEMA pairs;");
+        Execute(conn, """
+            CREATE TABLE pairs.Orders (
+                OrderId    INT           NOT NULL IDENTITY(1,1) CONSTRAINT PK_Orders PRIMARY KEY,
+                Status     CHAR(1)       NOT NULL,
+                CustomerId INT           NOT NULL,
+                Amount     DECIMAL(18,2) NOT NULL,
+                Placed     DATE          NOT NULL,
+                Doc        XML           NULL
+            );
+            """);
+        // Each pair is created in the order the report lists it: the lower index_id comes as index_a.
+        Execute(conn, "CREATE INDEX IX_Orders_Open ON pairs.Orders (CustomerId) WHERE Status = 'O';");
+        Execute(conn, "CREATE INDEX IX_Orders_Closed ON pairs.Orders (CustomerId) WHERE Status = 'C';");
+        Execute(conn, "CREATE INDEX IX_Orders_OpenAgain ON pairs.Orders (CustomerId) WHERE Status = 'O';");
+        Execute(conn, "CREATE UNIQUE INDEX UX_Orders_CustomerPlaced ON pairs.Orders (CustomerId, Placed);");
+        Execute(conn, "CREATE INDEX IX_Orders_CustomerPlaced ON pairs.Orders (CustomerId, Placed);");
+        Execute(conn, "CREATE INDEX IX_Orders_AmountStatusPlaced ON pairs.Orders (Amount) INCLUDE (Status, Placed);");
+        Execute(conn, "CREATE INDEX IX_Orders_AmountPlacedStatus ON pairs.Orders (Amount) INCLUDE (Placed, Status);");
+        Execute(conn, "CREATE INDEX IX_Orders_CustomerAmountDown ON pairs.Orders (CustomerId ASC, Amount DESC);");
+        Execute(conn, "CREATE INDEX IX_Orders_CustomerAmount ON pairs.Orders (CustomerId ASC, Amount ASC);");
+        Execute(conn, "CREATE INDEX IX_Orders_PlacedUp ON pairs.Orders (Placed ASC);");
+        Execute(conn, "CREATE INDEX IX_Orders_PlacedDown ON pairs.Orders (Placed DESC);");
+        Execute(conn, "CREATE PRIMARY XML INDEX PXML_Orders_Doc ON pairs.Orders (Doc);");
+        Execute(conn, "CREATE XML INDEX SXML_Orders_Doc ON pairs.Orders (Doc) USING XML INDEX PXML_Orders_Doc FOR PATH;");
+
+        Execute(conn, "CREATE SCHEMA wide;");
+        Execute(conn, $"""
+            CREATE TABLE wide.Wide (
+                WideId INT NOT NULL CONSTRAINT PK_Wide PRIMARY KEY,
+                {string.Join(", ", WideColumns.Select(c => $"[{c}] INT NULL"))}
+            );
+            """);
+        Execute(conn, $"CREATE INDEX IX_Wide_All ON wide.Wide (WideId) INCLUDE ({string.Join(", ", WideColumns.Select(c => $"[{c}]"))});");
+        Execute(conn, $"CREATE INDEX IX_Wide_AllReversed ON wide.Wide (WideId) INCLUDE ({string.Join(", ", Enumerable.Reverse(WideColumns).Select(c => $"[{c}]"))});");
     }
 
     [OneTimeTearDown]
@@ -156,6 +197,72 @@ public class IndexMetadataSchemaReaderTests
             Assert.That(health.TryGetProperty("notes", out _), Is.False);
         });
     }
+
+    #endregion
+
+    #region Duplicate indexes
+
+    [TestCase("pairs", "IX_Orders_Open", "IX_Orders_OpenAgain", TestName = "Duplicates_WithTheSameFilter_ArePaired")]
+    [TestCase("pairs", "UX_Orders_CustomerPlaced", "IX_Orders_CustomerPlaced",
+        TestName = "Duplicates_OneUniqueAndOneNot_ArePaired")]
+    [TestCase("pairs", "IX_Orders_AmountStatusPlaced", "IX_Orders_AmountPlacedStatus",
+        TestName = "Duplicates_IncludingTheSameColumnsInAnotherOrder_ArePaired")]
+    [TestCase("pairs", "IX_Orders_PlacedUp", "IX_Orders_PlacedDown", TestName = "Duplicates_WithEveryKeyReversed_ArePaired")]
+    [TestCase("wide", "IX_Wide_All", "IX_Wide_AllReversed", TestName = "Duplicates_WithLongListsOfIncludedColumns_ArePaired")]
+    public void Duplicates_ArePaired(string schema, string a, string b) =>
+        Assert.That(PairNames(schema), Has.Member((a, b)));
+
+    [TestCase("IX_Orders_Open", "IX_Orders_Closed", TestName = "Indexes_WithDifferentFilters_AreNotPaired")]
+    [TestCase("IX_Orders_CustomerAmountDown", "IX_Orders_CustomerAmount", TestName = "Indexes_WithSomeKeysReversed_AreNotPaired")]
+    [TestCase("PXML_Orders_Doc", "SXML_Orders_Doc", TestName = "XmlIndexes_AreNotPaired")]
+    public void Indexes_ThatOnlyLookAlike_AreNotPaired(string a, string b)
+    {
+        var names = PairNames("pairs");
+
+        Assert.That(names, Has.No.Member((a, b)).And.No.Member((b, a)));
+    }
+
+    [Test]
+    public void Duplicates_SayWhichIndexIsUnique()
+    {
+        var pair = Pair("UX_Orders_CustomerPlaced", "IX_Orders_CustomerPlaced");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(pair.GetProperty("index_a_is_unique").GetBoolean(), Is.True);
+            Assert.That(pair.GetProperty("index_b_is_unique").GetBoolean(), Is.False);
+            Assert.That(pair.GetProperty("index_a_type").GetString(), Is.EqualTo("NONCLUSTERED"));
+            Assert.That(pair.GetProperty("index_b_type").GetString(), Is.EqualTo("NONCLUSTERED"));
+        });
+    }
+
+    [Test]
+    public void Duplicates_WithAFilter_SayIt() =>
+        Assert.That(Pair("IX_Orders_Open", "IX_Orders_OpenAgain").GetProperty("filter_definition").GetString(),
+            Is.EqualTo("([Status]='O')"));
+
+    [Test]
+    public void Duplicates_ListTheirIncludedColumnsByName() =>
+        Assert.That(Pair("IX_Orders_AmountStatusPlaced", "IX_Orders_AmountPlacedStatus").GetProperty("include_cols").GetString(),
+            Is.EqualTo("Placed,Status"));
+
+    [Test]
+    public void TableSchema_WithALongListOfIncludedColumns_ListsThemAll()
+    {
+        var index = ParseObject(Reader.GetTableSchema("Wide", "wide")).GetProperty("indexes").EnumerateArray()
+            .Single(i => i.GetProperty("index_name").GetString() == "IX_Wide_All");
+
+        Assert.That(index.GetProperty("included_columns").GetString()!.Split(", "), Is.EqualTo(WideColumns));
+    }
+
+    private static List<(string?, string?)> PairNames(string schema) =>
+        ParseObject(Reader.GetIndexHealth(schema)).GetProperty("duplicate_indexes").EnumerateArray()
+            .Select(p => (p.GetProperty("index_a").GetString(), p.GetProperty("index_b").GetString()))
+            .ToList();
+
+    private static JsonElement Pair(string a, string b) =>
+        ParseObject(Reader.GetIndexHealth("pairs")).GetProperty("duplicate_indexes").EnumerateArray()
+            .Single(p => p.GetProperty("index_a").GetString() == a && p.GetProperty("index_b").GetString() == b);
 
     #endregion
 
