@@ -114,18 +114,19 @@ public sealed partial class SchemaReader
         // VIEW SERVER PERFORMANCE STATE reads before SQL Server 2022; then VIEW SERVER STATE decides.
         // The same holds for VIEW DATABASE PERFORMANCE STATE and VIEW DATABASE STATE, and both count
         // a permission implied from the server, so VIEW SERVER STATE answers yes for the database too.
+        // The database name goes quoted: unquoted, a name with a dot in it answers 0 even for sysadmin.
         using var cmd = CreateCommand(conn, """
             SELECT
-                CAST(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DEFINITION') AS bit),
-                CAST(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'SELECT') AS bit),
+                CAST(HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), 'DATABASE', 'VIEW DEFINITION') AS bit),
+                CAST(HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), 'DATABASE', 'SELECT') AS bit),
                 CAST(ISNULL(HAS_PERMS_BY_NAME('sys.sql_expression_dependencies', 'OBJECT', 'SELECT'), 0) AS bit),
                 CAST(ISNULL(COALESCE(HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER PERFORMANCE STATE'),
                                      HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE')), 0) AS bit),
                 (SELECT COUNT(*) FROM sys.sql_modules),
                 (SELECT COUNT(*) FROM sys.sql_modules WHERE definition IS NULL),
                 CAST(SERVERPROPERTY('ProductMajorVersion') AS int),
-                CAST(ISNULL(COALESCE(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DATABASE PERFORMANCE STATE'),
-                                     HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DATABASE STATE')), 0) AS bit);
+                CAST(ISNULL(COALESCE(HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), 'DATABASE', 'VIEW DATABASE PERFORMANCE STATE'),
+                                     HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), 'DATABASE', 'VIEW DATABASE STATE')), 0) AS bit);
             """);
         using var reader = cmd.ExecuteReader();
         reader.Read();
@@ -221,12 +222,15 @@ public sealed partial class SchemaReader
         var serverPermissions = ReadStrings(conn,
             "SELECT permission_name FROM fn_my_permissions(NULL, 'SERVER') ORDER BY permission_name;");
 
+        var deniedQueryStoreViews = probe.ReadDatabaseState ? DeniedQueryStoreViews(conn) : [];
         var needs = new GrantNeeds(
             ViewDefinition: !probe.ViewDefinition,
             SelectOnDatabase: !probe.SelectOnDatabase,
             SqlDependencies: !probe.ReadSqlDependencies,
             ServerState: !probe.ReadServerState,
-            DatabaseState: !probe.ReadDatabaseState);
+            // Holding the server permission, the login can lack the database one only through a DENY, which no
+            // GRANT lifts; the query_store area says so instead.
+            DatabaseState: !probe.ReadDatabaseState && !probe.ReadServerState);
 
         var result = new Dictionary<string, object?>
         {
@@ -259,7 +263,7 @@ public sealed partial class SchemaReader
         if (!probe.ViewDefinition)
             result["schema_view_definition"] = ReadSchemaViewDefinition(conn);
 
-        result["tools"] = DescribeTools(probe, user, login);
+        result["tools"] = DescribeTools(probe, user, login, deniedQueryStoreViews);
         result["grant_script"] = BuildGrantScript(database, user, login, probe.ProductMajorVersion, needs);
         if (windowsGroups.Count > 0)
             result["grant_note"] =
@@ -289,7 +293,7 @@ public sealed partial class SchemaReader
         return new { granted, missing };
     }
 
-    private static List<object> DescribeTools(AccessProbe probe, string user, string login)
+    private static List<object> DescribeTools(AccessProbe probe, string user, string login, List<string> deniedQueryStoreViews)
     {
         var u = QuoteName(user);
         var tools = new List<object>
@@ -354,20 +358,49 @@ public sealed partial class SchemaReader
                 grant = probe.ReadServerState ? null
                     : $"USE master; GRANT {ServerStatePermission(probe.ProductMajorVersion)} TO {QuoteName(login)};"
             },
-            new
-            {
-                area = "query_store",
-                tools = QueryStoreTools,
-                status = probe.ReadDatabaseState ? "complete" : "unavailable",
-                effect = probe.ReadDatabaseState ? null
-                    : "The Query Store tools fail: SQL Server denies the login the Query Store views.",
-                missing = probe.ReadDatabaseState ? null
-                    : DatabaseStatePermission(probe.ProductMajorVersion) + " on the database (VIEW SERVER STATE implies it)",
-                grant = probe.ReadDatabaseState ? null
-                    : $"GRANT {DatabaseStatePermission(probe.ProductMajorVersion)} TO {u};"
-            }
+            DescribeQueryStore(probe, u, deniedQueryStoreViews)
         };
         return tools;
+    }
+
+    /// <summary>
+    /// The query_store area. The tools fail without the database permission, or when SELECT on one of the views was
+    /// denied or revoked; without VIEW DEFINITION they work but cannot name most modules.
+    /// </summary>
+    private static object DescribeQueryStore(AccessProbe probe, string u, List<string> deniedViews)
+    {
+        var permission = DatabaseStatePermission(probe.ProductMajorVersion);
+        var views = string.Join(", ", deniedViews.Select(v => "sys." + v));
+        var (status, effect, missing, grant) =
+            !probe.ReadDatabaseState && probe.ReadServerState
+                ? ("unavailable",
+                   $"The Query Store tools fail: the login holds {ServerStatePermission(probe.ProductMajorVersion)} on the "
+                   + $"server, which implies {permission}, so a DENY in this database takes it away, and no GRANT lifts "
+                   + "a DENY: the database owner has to revoke it.",
+                   $"{permission} on the database (denied)",
+                   (string?)null)
+            : !probe.ReadDatabaseState
+                ? ("unavailable",
+                   "The Query Store tools fail: SQL Server denies the login the Query Store views.",
+                   permission + " on the database (VIEW SERVER STATE implies it)",
+                   $"GRANT {permission} TO {u};")
+            : deniedViews.Count > 0
+                ? ("unavailable",
+                   $"The Query Store tools fail: SELECT on {views} is denied to the login, or was revoked from public, "
+                   + "which every database grants it to. No GRANT to the login lifts a DENY: the database owner has to "
+                   + "revoke it, or grant SELECT to public again.",
+                   "SELECT on " + views,
+                   null)
+            : !probe.ViewDefinition
+                ? ("partial",
+                   "The Query Store tools work, but SQL Server hides the name of every procedure, function and trigger "
+                   + "the login holds no permission on: a query such a module runs shows object null with its object_id, "
+                   + "and find_query_store_queries cannot find the module by object_name.",
+                   "VIEW DEFINITION on the database",
+                   $"GRANT VIEW DEFINITION TO {u};")
+            : ("complete", (string?)null, (string?)null, (string?)null);
+
+        return new { area = "query_store", tools = QueryStoreTools, status, effect, missing, grant };
     }
 
     private static readonly string[] QueryStoreTools =

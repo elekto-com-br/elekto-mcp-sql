@@ -23,8 +23,13 @@ namespace Elekto.Mcp.Sql.Data;
 /// </para>
 /// <para>
 /// When a plan has more operators than asked for, the costliest are kept together with every operator
-/// above them, so the tree still reads from the root down. Fields absent from an operator or a statement
-/// were absent from the plan.
+/// above them, so the tree still reads from the root down; the warnings of every operator still reach the
+/// statement. Fields absent from an operator or a statement were absent from the plan, or are of the kinds
+/// this leaves out: output columns, defined values, and sort or grouping keys.
+/// </para>
+/// <para>
+/// A Query Store plan is the estimated plan, so nothing measured at run time is in it. The statements read
+/// are the simple ones, the conditions of IF and WHILE, and each operation of a cursor.
 /// </para>
 /// </remarks>
 internal static class ShowplanSummary
@@ -54,13 +59,35 @@ internal static class ShowplanSummary
 
     public static Dictionary<string, object?> Summarize(string planXml, int maxOperators)
     {
-        var statements = Load(planXml).Descendants(Ns + "StmtSimple").ToList();
-        return new Dictionary<string, object?>
+        var statements = new List<(XElement Statement, XElement? Plan, XElement? CursorOperation)>();
+        foreach (var element in Load(planXml).Descendants())
+        {
+            if (element.Name == Ns + "StmtSimple")
+                statements.Add((element, element.Element(Ns + "QueryPlan"), null));
+            else if (element.Name == Ns + "StmtCond")
+                // An IF or a WHILE: its plan is the condition's, and the statements it guards come as statements of their own.
+                statements.Add((element, element.Element(Ns + "Condition")?.Element(Ns + "QueryPlan"), null));
+            else if (element.Name == Ns + "StmtCursor")
+            {
+                // A cursor has a plan per operation: the query that fills it, the one that fetches from it.
+                var operations = element.Element(Ns + "CursorPlan")?.Elements(Ns + "Operation").ToList() ?? [];
+                if (operations.Count == 0) statements.Add((element, null, null));
+                foreach (var operation in operations)
+                    statements.Add((element, operation.Element(Ns + "QueryPlan"), operation));
+            }
+        }
+
+        var result = new Dictionary<string, object?>
         {
             ["statement_count"] = statements.Count,
             ["statements_truncated"] = statements.Count > MaxStatements,
-            ["statements"] = statements.Take(MaxStatements).Select(s => Statement(s, maxOperators)).ToList()
+            ["statements"] = statements.Take(MaxStatements)
+                .Select(s => Statement(s.Statement, s.Plan, s.CursorOperation, maxOperators)).ToList()
         };
+        if (statements.Count == 0)
+            result["note"] = "The plan holds none of the statements this summary reads: a simple statement, the "
+                             + "condition of an IF or WHILE, or a cursor.";
+        return result;
     }
 
     private static XDocument Load(string xml)
@@ -70,7 +97,8 @@ internal static class ShowplanSummary
         return XDocument.Load(reader);
     }
 
-    private static Dictionary<string, object?> Statement(XElement statement, int maxOperators)
+    private static Dictionary<string, object?> Statement(
+        XElement statement, XElement? plan, XElement? cursorOperation, int maxOperators)
     {
         var text = (string?)statement.Attribute("StatementText");
         var result = new Dictionary<string, object?>
@@ -78,6 +106,8 @@ internal static class ShowplanSummary
             ["statement_text"] = Truncate(text?.Trim(), TextLength),
             ["statement_text_length"] = text?.Length,
             ["statement_type"] = (string?)statement.Attribute("StatementType"),
+            ["cursor_operation"] = (string?)cursorOperation?.Attribute("OperationType"),
+            ["cursor_type"] = (string?)cursorOperation?.Parent?.Attribute("CursorActualType"),
             ["estimated_rows"] = Number(statement, "StatementEstRows"),
             ["estimated_cost"] = Number(statement, "StatementSubTreeCost", 4),
             ["optimization_level"] = (string?)statement.Attribute("StatementOptmLevel"),
@@ -87,13 +117,14 @@ internal static class ShowplanSummary
             ["query_plan_hash"] = (string?)statement.Attribute("QueryPlanHash")
         };
 
-        var dispatcher = statement.Descendants(Ns + "Dispatcher").FirstOrDefault();
+        var dispatcher = statement.Name == Ns + "StmtSimple" ? statement.Descendants(Ns + "Dispatcher").FirstOrDefault() : null;
         if (dispatcher is not null) result["parameter_sensitive_predicates"] = Dispatcher(dispatcher);
 
-        var plan = statement.Element(Ns + "QueryPlan");
         result["has_plan"] = plan is not null;
         if (plan is null) return Compact(result);
 
+        // A compiled plan names its degree of parallelism only sometimes; whether an operator runs in parallel it always says.
+        result["parallel_plan"] = plan.Descendants(Ns + "RelOp").Any(r => (string?)r.Attribute("Parallel") is "1" or "true");
         result["degree_of_parallelism"] = Integer(plan, "DegreeOfParallelism");
         result["non_parallel_plan_reason"] = (string?)plan.Attribute("NonParallelPlanReason");
         result["query_variant_id"] = Integer(plan, "QueryVariantID");
@@ -146,6 +177,7 @@ internal static class ShowplanSummary
         public int? Parent { get; init; }
         public double OwnCost { get; set; }
         public required Dictionary<string, object?> Fields { get; init; }
+        public required List<Dictionary<string, object?>> Warnings { get; init; }
     }
 
     /// <summary>
@@ -197,6 +229,17 @@ internal static class ShowplanSummary
         result["operators_total"] = operators.Count;
         result["operators_shown"] = shown.Count;
         result["operators"] = shown;
+
+        // The engine writes most warnings on the operator they concern (a join without a predicate, a column without
+        // statistics); they join the statement's list with its node_id, so that the operator limit cannot hide one.
+        if (result["warnings"] is List<Dictionary<string, object?>> warnings)
+            foreach (var o in operators)
+            foreach (var w in o.Warnings)
+            {
+                var warning = new Dictionary<string, object?> { ["node_id"] = o.Id };
+                foreach (var (key, value) in w) warning[key] = value;
+                warnings.Add(warning);
+            }
     }
 
     /// <summary>The RelOps directly under this one, however deep the operator's own elements nest them.</summary>
@@ -254,46 +297,87 @@ internal static class ShowplanSummary
                 fields["access"] = (string?)detail.Attribute("Lookup") is "1" or "true" ? "lookup"
                     : seek is not null ? "seek"
                     : "scan";
-                fields["seek_predicate"] = seek is null ? null : SeekPredicate(seek);
+                fields["seek_predicate"] = seek is null
+                    ? null
+                    : SeekPredicate(seek.Descendants().Where(e => e.Name.LocalName is "SeekPredicateNew" or "SeekPredicate"));
+            }
+            else if (detail.Element(Ns + "SeekPredicateNew") is not null)
+            {
+                // An index spool builds an index on these keys and seeks it, and an update can seek too.
+                fields["seek_predicate"] = SeekPredicate(detail.Elements(Ns + "SeekPredicateNew"));
             }
 
+            // A hash join keeps its condition as a probe residual, a merge join as a residual.
+            var predicate = detail.Element(Ns + "Predicate") ?? detail.Element(Ns + "ProbeResidual") ?? detail.Element(Ns + "Residual");
             fields["predicate"] = Truncate(
-                ShortenNames(detail.Element(Ns + "Predicate")?.Descendants(Ns + "ScalarOperator").FirstOrDefault()
-                    ?.Attribute("ScalarString")?.Value),
+                ShortenNames(predicate?.Descendants(Ns + "ScalarOperator").FirstOrDefault()?.Attribute("ScalarString")?.Value),
                 PredicateLength);
+            fields["join_keys"] = JoinKeys(detail);
         }
 
         var warnings = Warnings(relOp.Element(Ns + "Warnings"));
         if (warnings.Count > 0) fields["warnings"] = warnings.Select(w => w["type"]).ToList();
 
-        return new Operator { Id = id, Parent = parent, Fields = fields };
+        return new Operator { Id = id, Parent = parent, Fields = fields, Warnings = warnings };
     }
 
-    /// <summary>The seek written as comparisons: [ReferenceDate] = [@d] AND [Code] &gt;= N'A'.</summary>
-    private static string? SeekPredicate(XElement seekPredicates)
+    /// <summary>
+    /// The seek written as comparisons: [ReferenceDate] = [@d] AND [Code] &gt;= N'A'. Each group (a SeekPredicateNew)
+    /// is one seek whose bounds all hold; several groups are separate seeks, as for an IN list, so they read as OR.
+    /// </summary>
+    private static string? SeekPredicate(IEnumerable<XElement> groups)
     {
-        var parts = new List<string>();
-        foreach (var bound in seekPredicates.Descendants()
-                     .Where(e => e.Name.LocalName is "Prefix" or "StartRange" or "EndRange"))
+        var seeks = new List<string>();
+        foreach (var group in groups)
         {
-            var comparison = (string?)bound.Attribute("ScanType") switch
+            var parts = new List<string>();
+            foreach (var bound in group.Descendants().Where(e => e.Name.LocalName is "Prefix" or "StartRange" or "EndRange"))
             {
-                "EQ" => "=",
-                "GE" => ">=",
-                "GT" => ">",
-                "LE" => "<=",
-                "LT" => "<",
-                var other => other ?? "?"
-            };
-            var columns = bound.Element(Ns + "RangeColumns")?.Elements(Ns + "ColumnReference")
-                .Select(c => (string?)c.Attribute("Column") ?? "?").ToList() ?? [];
-            var values = bound.Element(Ns + "RangeExpressions")?.Elements(Ns + "ScalarOperator")
-                .Select(s => ShortenNames((string?)s.Attribute("ScalarString")) ?? "?").ToList() ?? [];
-            for (var i = 0; i < columns.Count; i++)
-                parts.Add($"{columns[i]} {comparison} {(i < values.Count ? values[i] : "?")}");
+                var comparison = (string?)bound.Attribute("ScanType") switch
+                {
+                    "EQ" => "=",
+                    "GE" => ">=",
+                    "GT" => ">",
+                    "LE" => "<=",
+                    "LT" => "<",
+                    var other => other ?? "?"
+                };
+                var columns = bound.Element(Ns + "RangeColumns")?.Elements(Ns + "ColumnReference")
+                    .Select(c => (string?)c.Attribute("Column") ?? "?").ToList() ?? [];
+                var values = bound.Element(Ns + "RangeExpressions")?.Elements(Ns + "ScalarOperator")
+                    .Select(s => ShortenNames((string?)s.Attribute("ScalarString")) ?? "?").ToList() ?? [];
+                for (var i = 0; i < columns.Count; i++)
+                    parts.Add($"{columns[i]} {comparison} {(i < values.Count ? values[i] : "?")}");
+            }
+            if (parts.Count > 0) seeks.Add(string.Join(" AND ", parts.Distinct()));
         }
 
-        return parts.Count == 0 ? null : Truncate(string.Join(" AND ", parts.Distinct()), PredicateLength);
+        var distinct = seeks.Distinct().ToList();
+        if (distinct.Count == 0) return null;
+        return Truncate(
+            distinct.Count == 1
+                ? distinct[0]
+                : string.Join(" OR ", distinct.Select(s => s.Contains(" AND ", StringComparison.Ordinal) ? $"({s})" : s)),
+            PredicateLength);
+    }
+
+    /// <summary>The columns a hash or merge join matches, in pairs: [i].[Id] = [d].[ItemId].</summary>
+    private static string? JoinKeys(XElement detail)
+    {
+        var (left, right) = detail.Element(Ns + "HashKeysProbe") is not null
+            ? (detail.Element(Ns + "HashKeysBuild"), detail.Element(Ns + "HashKeysProbe"))
+            : (detail.Element(Ns + "OuterSideJoinColumns"), detail.Element(Ns + "InnerSideJoinColumns"));
+        if (left is null || right is null) return null;
+
+        static List<string> Columns(XElement holder) => holder.Elements(Ns + "ColumnReference").Select(c =>
+        {
+            var column = (string?)c.Attribute("Column") ?? "?";
+            var owner = (string?)c.Attribute("Alias") ?? (string?)c.Attribute("Table");
+            return owner is null ? $"[{column}]" : $"{owner}.[{column}]";
+        }).ToList();
+
+        var pairs = Columns(left).Zip(Columns(right), (l, r) => $"{l} = {r}").ToList();
+        return pairs.Count == 0 ? null : Truncate(string.Join(" AND ", pairs), PredicateLength);
     }
 
     /// <summary>

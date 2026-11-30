@@ -13,7 +13,7 @@ namespace Elekto.Mcp.Sql.Tests;
 [TestFixture]
 public class AccessReportTests
 {
-    private static readonly SchemaReader.GrantNeeds Everything = new(true, true, true, true);
+    private static readonly SchemaReader.GrantNeeds Everything = new(true, true, true, true, DatabaseState: true);
 
     [TestCase(14, "VIEW SERVER STATE")]
     [TestCase(15, "VIEW SERVER STATE")]

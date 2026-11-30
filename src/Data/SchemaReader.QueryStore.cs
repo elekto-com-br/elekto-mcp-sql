@@ -21,8 +21,14 @@ namespace Elekto.Mcp.Sql.Data;
 /// <para>
 /// The views need VIEW DATABASE STATE (VIEW DATABASE PERFORMANCE STATE from SQL Server 2022), which
 /// VIEW SERVER STATE implies. Without it every view fails with error 262, so the permission is checked
-/// first and the failure names the GRANT. The Query Store is off by default before SQL Server 2022; an
-/// empty answer would then read as "nothing regressed", so that is a failure too.
+/// first and the failure names the GRANT. The Query Store is off by default before SQL Server 2022, and
+/// one that never recorded anything would answer every question with an empty list that reads as
+/// "nothing regressed", so that is a failure too. One turned off after recording keeps its history, which
+/// these tools still read, with a note that nothing newer was recorded.
+/// </para>
+/// <para>
+/// Each Query Store interval counts in a window when it ends inside it, so the interval that straddles a
+/// window's start counts in that window, and the window reaches back by up to one interval.
 /// </para>
 /// </remarks>
 public sealed partial class SchemaReader
@@ -32,12 +38,38 @@ public sealed partial class SchemaReader
     private const int MaxHistoryRows = 400;
     private const int ListedTextLength = 300;
     private const int HistoryTextLength = 4000;
+    private const int MaxTextPatternLength = 1000;
 
     private const string RecompileNote =
         "The Query Store keeps each plan's first and last compile time and its compile count, not every "
         + "recompilation: a change of plan shows as a change of plan_id between rows.";
 
-    private sealed record QueryStoreState(Dictionary<string, object?> Header, string ServerOffset, int MajorVersion, List<string> Notes);
+    private const string HiddenModulesNote =
+        "The login lacks VIEW DEFINITION on the database, so SQL Server hides the name of every procedure, function "
+        + "and trigger it holds no permission on: a query such a module runs shows object null with its object_id, "
+        + "and object_name cannot find the module.";
+
+    private const string WindowNote =
+        "Each Query Store interval counts in the window it ends in, so a window reaches back by up to one interval "
+        + "(interval_length_minutes).";
+
+    private sealed record QueryStoreState(
+        Dictionary<string, object?> Header, string ServerOffset, int MajorVersion, bool ViewDefinition, List<string> Notes)
+    {
+        /// <summary>
+        /// From SQL Server 2022 a parameter-sensitive query runs as variants, each a query of its own whose plans
+        /// carry the runtime statistics; the parent is the query a caller knows, so the variants count under it.
+        /// </summary>
+        public bool HasVariants => MajorVersion >= 16;
+
+        /// <summary>The query a plan's statistics count under: its parent when it is a variant.</summary>
+        public string QueryOf(string alias) =>
+            HasVariants ? $"COALESCE(v.parent_query_id, {alias}.query_id)" : $"{alias}.query_id";
+
+        /// <summary>The join <see cref="QueryOf"/> needs, on the alias of a view with a query_id.</summary>
+        public string VariantJoin(string alias) =>
+            HasVariants ? $"LEFT JOIN sys.query_store_query_variant v ON v.query_variant_query_id = {alias}.query_id" : "";
+    }
 
     /// <summary>The SET options SQL Server records per compiled query, with their bits in set_options.</summary>
     private static readonly (string Name, long Bit)[] SetOptionBits =
@@ -47,9 +79,24 @@ public sealed partial class SchemaReader
         ("ARITHABORT", 4096), ("NUMERIC_ROUNDABORT", 8192)
     ];
 
-    /// <summary>The options a connection normally sets; listing the ones that are off shows how a context differs.</summary>
+    /// <summary>
+    /// The options every common driver turns on; listing the ones that are off shows how a context differs.
+    /// ARITHABORT is not among them: SSMS turns it on and the drivers leave it off, so it separates SSMS's
+    /// copy of a query from the application's, and the 'on' list shows which one this is.
+    /// </summary>
     private static readonly string[] UsualSetOptions =
-        ["ANSI_NULLS", "ANSI_PADDING", "ANSI_WARNINGS", "ARITHABORT", "CONCAT_NULL_YIELDS_NULL", "QUOTED_IDENTIFIER"];
+        ["ANSI_NULLS", "ANSI_PADDING", "ANSI_WARNINGS", "CONCAT_NULL_YIELDS_NULL", "QUOTED_IDENTIFIER"];
+
+    /// <summary>
+    /// The views the Query Store tools read. Every database grants SELECT on them to public; a DENY or a REVOKE
+    /// takes that away even from a login with the database permission.
+    /// </summary>
+    private static readonly string[] QueryStoreViews =
+    [
+        "database_query_store_options", "query_store_query", "query_store_query_text", "query_store_plan",
+        "query_store_runtime_stats", "query_store_runtime_stats_interval", "query_store_wait_stats",
+        "query_context_settings", "query_store_query_variant"
+    ];
 
     private sealed record RegressionMetric(string Average, string Maximum, string Deviation, string Unit, double Scale);
 
@@ -62,24 +109,23 @@ public sealed partial class SchemaReader
     };
 
     /// <summary>
-    /// Checks the login may read the Query Store and that it is on, and reads its options: every answer
-    /// carries them, since how much history exists depends on them.
+    /// Checks the login may read the Query Store and that this database has one with something in it, and
+    /// reads its options: every answer carries them, since how much history exists depends on them.
     /// </summary>
-    private QueryStoreState OpenQueryStore(SqlConnection conn, bool requireOn = true)
+    private QueryStoreState OpenQueryStore(SqlConnection conn)
     {
         var probe = ProbeAccess(conn);
-        if (!probe.ReadDatabaseState)
-        {
-            var permission = DatabaseStatePermission(probe.ProductMajorVersion);
-            string user;
-            using (var cmd = CreateCommand(conn, "SELECT USER_NAME();"))
-                user = Convert.ToString(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) ?? "";
+        if (!probe.ReadDatabaseState) throw MissingDatabaseState(conn, probe);
+
+        var denied = DeniedQueryStoreViews(conn);
+        if (denied.Count > 0)
             throw new ToolInputException(
-                $"Reading the Query Store needs {permission} on the database, which this login lacks.",
-                $"GRANT {permission} TO {QuoteName(user)}; run in the database, gives it, and so does VIEW SERVER "
-                + "STATE on the server. " + CheckPermissionsHint,
+                $"SELECT on {string.Join(", ", denied.Select(v => "sys." + v))} is denied to this login, or was revoked "
+                + $"from public, so the Query Store cannot be read even with {DatabaseStatePermission(probe.ProductMajorVersion)}.",
+                "Every database grants SELECT on the Query Store views to public. A DENY on them (to the login, a role "
+                + "it belongs to, or public) or a REVOKE from public takes that away, and no GRANT to the login lifts a "
+                + "DENY: the database owner has to revoke it, or grant SELECT to public again.",
                 null);
-        }
 
         var header = new Dictionary<string, object?>();
         string offset;
@@ -92,7 +138,14 @@ public sealed partial class SchemaReader
             """))
         using (var reader = cmd.ExecuteReader())
         {
-            reader.Read();
+            if (!reader.Read())
+                throw new ToolInputException(
+                    "This database has no Query Store: SQL Server keeps none in master or tempdb (nor, on SQL Server "
+                    + "2019, in model).",
+                    "The Query Store tools read the Query Store of a user database; pass the name under which that "
+                    + "database is registered. list_databases lists them.",
+                    null);
+
             string[] names =
             [
                 "actual_state", "desired_state", "readonly_reason", "current_storage_size_mb", "max_storage_size_mb",
@@ -105,15 +158,72 @@ public sealed partial class SchemaReader
         }
         header["time_zone_offset"] = offset;
 
-        if (requireOn && header["actual_state"] as string == "OFF")
-            throw new ToolInputException(
-                "The Query Store is OFF in this database, so it holds no history of queries or plans to read.",
-                "Turning it on (ALTER DATABASE ... SET QUERY_STORE = ON) is the database owner's decision, and history "
-                + "starts from then. It is off by default before SQL Server 2022, and a restored or upgraded database "
-                + "keeps the setting it had. get_optimizer_settings shows the Query Store options.",
+        var notes = QueryStoreNotes(header).ToList();
+        if (header["actual_state"] as string == "OFF")
+        {
+            // OFF stops the recording but keeps what was recorded, and the views still return it.
+            using var cmd = CreateCommand(conn, """
+                SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.query_store_query) THEN 1 ELSE 0 END,
+                       (SELECT MAX(end_time) FROM sys.query_store_runtime_stats_interval);
+                """);
+            using var reader = cmd.ExecuteReader();
+            reader.Read();
+            if (reader.GetInt32(0) == 0)
+                throw new ToolInputException(
+                    "The Query Store is OFF in this database and holds no history of queries or plans to read.",
+                    "Turning it on (ALTER DATABASE ... SET QUERY_STORE = ON) is the database owner's decision, and history "
+                    + "starts from then. It is off by default before SQL Server 2022, and a restored or upgraded database "
+                    + "keeps the setting it had. get_optimizer_settings shows the Query Store options.",
+                    null);
+
+            notes.Add(reader.IsDBNull(1)
+                ? "What the Query Store recorded before it was turned off is still there, and is what this answer reads."
+                : "What the Query Store recorded before it was turned off is still there, and is what this answer reads; "
+                  + $"its last interval ended at {FormatTime(reader.GetDateTimeOffset(1))}, so a window after that finds nothing.");
+        }
+
+        if (!probe.ViewDefinition) notes.Add(HiddenModulesNote);
+        return new QueryStoreState(header, offset, probe.ProductMajorVersion, probe.ViewDefinition, notes);
+    }
+
+    /// <summary>
+    /// The failure for a login the Query Store views refuse. Holding the server permission, which implies the
+    /// database one, it can only be refused by a DENY in this database, and then a GRANT would change nothing.
+    /// </summary>
+    private ToolInputException MissingDatabaseState(SqlConnection conn, AccessProbe probe)
+    {
+        var permission = DatabaseStatePermission(probe.ProductMajorVersion);
+        var serverPermission = ServerStatePermission(probe.ProductMajorVersion);
+        string user;
+        using (var cmd = CreateCommand(conn, "SELECT USER_NAME();"))
+            user = Convert.ToString(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) ?? "";
+
+        if (probe.ReadServerState)
+            return new ToolInputException(
+                $"Reading the Query Store needs {permission} on the database. This login holds {serverPermission} on the "
+                + "server, which implies it, so a DENY in this database takes it away.",
+                $"A DENY of {permission} or VIEW DATABASE STATE, to {QuoteName(user)}, a role it belongs to, or public, "
+                + "wins over every GRANT: the database owner has to revoke it. " + CheckPermissionsHint,
                 null);
 
-        return new QueryStoreState(header, offset, probe.ProductMajorVersion, QueryStoreNotes(header).ToList());
+        return new ToolInputException(
+            $"Reading the Query Store needs {permission} on the database, which this login lacks.",
+            $"GRANT {permission} TO {QuoteName(user)}; run in the database, gives it, and so does {serverPermission} "
+            + "on the server. If a DENY of it applies to the login, a GRANT does not lift it: the DENY has to be revoked. "
+            + CheckPermissionsHint,
+            null);
+    }
+
+    /// <summary>The Query Store views the login may not SELECT. A view this version lacks answers NULL, not 0, and is not listed.</summary>
+    internal List<string> DeniedQueryStoreViews(SqlConnection conn)
+    {
+        var views = string.Join(", ", QueryStoreViews.Select(v => $"('{v}')"));
+        return ReadStrings(conn, $"""
+            SELECT v.name
+            FROM (VALUES {views}) v(name)
+            WHERE HAS_PERMS_BY_NAME('sys.' + v.name, 'OBJECT', 'SELECT') = 0
+            ORDER BY v.name;
+            """);
     }
 
     #region find_query_store_queries
@@ -122,6 +232,16 @@ public sealed partial class SchemaReader
     {
         CheckRange(days, 1, 3650, "days", 7);
         CheckRange(top, 1, MaxListedQueries, "top", 20);
+        if (textPattern is { Length: > MaxTextPatternLength })
+            throw new ToolInputException(
+                $"'text_pattern' is at most {MaxTextPatternLength} characters; {textPattern.Length} were given.",
+                "A distinctive fragment of the query, such as a table and a column name, is enough to find it.",
+                new { text_pattern = "GenericSecurity" });
+        if (schema is not null && objectName is null)
+            throw new ToolInputException(
+                "'schema' narrows 'object_name' and means nothing without it.",
+                "Give object_name too, or leave schema empty. To find a statement by its text use text_pattern.",
+                new { object_name = "LoadPrices", schema = "Feeder" });
         if (objectName is not null) ValidateIdentifier(objectName, "object_name");
         if (schema is not null) ValidateIdentifier(schema, nameof(schema));
 
@@ -131,22 +251,22 @@ public sealed partial class SchemaReader
         var objectFilter = "";
         if (objectName is not null)
         {
-            var ids = ResolveModuleIds(conn, objectName, schema);
+            var ids = ResolveModuleIds(conn, objectName, schema, store.ViewDefinition);
             objectFilter = $"AND q.object_id IN ({string.Join(", ", ids)})";
         }
 
         using var cmd = CreateCommand(conn, $"""
             DECLARE @windowStart datetimeoffset = DATEADD(DAY, -@days, SYSDATETIMEOFFSET());
             WITH matched AS (
-                SELECT q.query_id, q.query_text_id, q.object_id, q.last_execution_time, q.count_compiles,
-                       q.last_compile_start_time
+                SELECT DISTINCT {store.QueryOf("q")} AS query_id
                 FROM sys.query_store_query q
                 JOIN sys.query_store_query_text qt ON qt.query_text_id = q.query_text_id
+                {store.VariantJoin("q")}
                 WHERE (@pattern IS NULL OR qt.query_sql_text LIKE @pattern)
                   {objectFilter}
             ),
             totals AS (
-                SELECT p.query_id,
+                SELECT {store.QueryOf("p")} AS query_id,
                        SUM(rs.count_executions) AS executions,
                        COUNT(DISTINCT p.plan_id) AS plans_used,
                        SUM(rs.avg_duration * rs.count_executions) / 1000.0 AS total_duration_ms,
@@ -155,19 +275,21 @@ public sealed partial class SchemaReader
                        SUM(rs.avg_logical_io_reads * rs.count_executions) AS total_logical_reads,
                        SUM(CASE WHEN rs.execution_type <> 0 THEN rs.count_executions ELSE 0 END) AS failed_executions
                 FROM sys.query_store_plan p
+                {store.VariantJoin("p")}
                 JOIN sys.query_store_runtime_stats rs ON rs.plan_id = p.plan_id
                 JOIN sys.query_store_runtime_stats_interval i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
-                WHERE i.start_time >= @windowStart
-                  AND p.query_id IN (SELECT query_id FROM matched)
-                GROUP BY p.query_id
+                WHERE i.end_time > @windowStart
+                  AND {store.QueryOf("p")} IN (SELECT query_id FROM matched)
+                GROUP BY {store.QueryOf("p")}
             )
             SELECT TOP (@limit)
                    m.query_id,
-                   OBJECT_SCHEMA_NAME(m.object_id) AS object_schema,
-                   OBJECT_NAME(m.object_id) AS object_name,
+                   OBJECT_SCHEMA_NAME(q.object_id) AS object_schema,
+                   OBJECT_NAME(q.object_id) AS object_name,
                    LEFT(qt.query_sql_text, {ListedTextLength}) AS query_text,
                    LEN(qt.query_sql_text) AS query_text_length,
-                   (SELECT COUNT(*) FROM sys.query_store_plan p WHERE p.query_id = m.query_id) AS plan_count,
+                   (SELECT COUNT(*) FROM sys.query_store_plan p {store.VariantJoin("p")}
+                    WHERE {store.QueryOf("p")} = m.query_id) AS plan_count,
                    ISNULL(t.executions, 0) AS executions,
                    ISNULL(t.plans_used, 0) AS plans_used,
                    t.total_duration_ms,
@@ -175,17 +297,19 @@ public sealed partial class SchemaReader
                    t.total_cpu_ms,
                    t.total_logical_reads,
                    ISNULL(t.failed_executions, 0) AS failed_executions,
-                   m.last_execution_time,
-                   m.count_compiles,
-                   m.last_compile_start_time
+                   q.last_execution_time,
+                   q.count_compiles,
+                   q.last_compile_start_time,
+                   q.object_id
             FROM matched m
-            JOIN sys.query_store_query_text qt ON qt.query_text_id = m.query_text_id
+            JOIN sys.query_store_query q ON q.query_id = m.query_id
+            JOIN sys.query_store_query_text qt ON qt.query_text_id = q.query_text_id
             LEFT JOIN totals t ON t.query_id = m.query_id
-            ORDER BY ISNULL(t.total_duration_ms, 0) DESC, m.last_execution_time DESC;
+            ORDER BY ISNULL(t.total_duration_ms, 0) DESC, q.last_execution_time DESC, m.query_id;
             """);
         cmd.Parameters.AddWithValue("@days", days);
         cmd.Parameters.AddWithValue("@limit", top + 1);
-        cmd.Parameters.Add(new SqlParameter("@pattern", System.Data.SqlDbType.NVarChar, 4000) { Value = ToLikePattern(textPattern) });
+        cmd.Parameters.Add(new SqlParameter("@pattern", System.Data.SqlDbType.NVarChar, 4000) { Value = ContainsPattern(textPattern) });
 
         var queries = new List<Dictionary<string, object?>>();
         using (var reader = cmd.ExecuteReader())
@@ -200,6 +324,7 @@ public sealed partial class SchemaReader
                 {
                     ["query_id"] = reader.GetInt64(0),
                     ["object"] = QualifiedName(reader, 1, 2),
+                    ["object_id"] = ModuleId(reader, 16),
                     ["query_text"] = reader.IsDBNull(3) ? null : reader.GetString(3),
                     ["query_text_length"] = reader.IsDBNull(4) ? null : reader.GetValue(4),
                     ["plan_count"] = reader.GetInt32(5),
@@ -209,6 +334,8 @@ public sealed partial class SchemaReader
                     ["avg_duration_ms"] = executions > 0 ? Round2(totalDuration / executions) : null,
                     ["max_duration_ms"] = reader.IsDBNull(9) ? null : Round2(reader.GetDouble(9)),
                     ["total_cpu_ms"] = Round2(totalCpu),
+                    ["avg_cpu_ms"] = executions > 0 ? Round2(totalCpu / executions) : null,
+                    ["total_logical_reads"] = Round2(totalReads),
                     ["avg_logical_reads"] = executions > 0 ? Round2(totalReads / executions) : null,
                     ["failed_executions"] = Convert.ToInt64(reader.GetValue(12), CultureInfo.InvariantCulture),
                     ["last_execution_time"] = reader.IsDBNull(13) ? null : reader.GetValue(13),
@@ -229,12 +356,26 @@ public sealed partial class SchemaReader
             ["query_count"] = queries.Count,
             ["truncated"] = truncated,
             ["queries"] = queries,
-            ["notes"] = store.Notes
+            ["notes"] = new List<string>(store.Notes) { WindowNote }
         });
     }
 
+    /// <summary>
+    /// A LIKE pattern that finds <paramref name="text"/> as written anywhere in a query's text. Query text is full
+    /// of brackets and underscores, which LIKE would read as wildcards: a pasted [dbo].[Orders] would then match
+    /// one of d, b or o followed by a dot, and miss the query it came from.
+    /// </summary>
+    internal static object ContainsPattern(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return DBNull.Value;
+
+        // The bracket first, since the other two escapes are brackets themselves.
+        var escaped = text.Replace("[", "[[]").Replace("%", "[%]").Replace("_", "[_]");
+        return $"%{escaped}%";
+    }
+
     /// <summary>The procedures, functions and triggers called <paramref name="name"/>, whose statements the Query Store attributes to them.</summary>
-    private List<int> ResolveModuleIds(SqlConnection conn, string name, string? schema)
+    private List<int> ResolveModuleIds(SqlConnection conn, string name, string? schema, bool viewDefinition)
     {
         using var cmd = CreateCommand(conn, """
             SELECT o.object_id
@@ -256,7 +397,11 @@ public sealed partial class SchemaReader
         var where = schema is null ? "" : $" in schema '{schema}'";
         throw new ToolInputException(
             $"No procedure, function or trigger named '{name}'{where} is visible to this login.",
-            "list_procedures and list_functions list the modules the login can see; leave 'object_name' empty to "
+            (viewDefinition
+                ? ""
+                : "Without VIEW DEFINITION on the database, SQL Server hides, without an error, every module the login "
+                  + "holds no permission on. " + CheckPermissionsHint + " ")
+            + "list_procedures and list_functions list the modules the login can see; leave 'object_name' empty to "
             + "search the query text instead.",
             null);
     }
@@ -284,10 +429,8 @@ public sealed partial class SchemaReader
         var store = OpenQueryStore(conn);
         var query = ReadQueryStoreQuery(conn, queryId);
 
-        // From SQL Server 2022 a parameter-sensitive query runs as variants, each a query of its own whose
-        // plans carry the runtime statistics; the parent is what a caller knows, so its variants come with it.
         var queryIds = new List<long> { queryId };
-        if (store.MajorVersion >= 16)
+        if (store.HasVariants)
         {
             using var cmd = CreateCommand(conn, """
                 SELECT query_variant_query_id FROM sys.query_store_query_variant WHERE parent_query_id = @queryId;
@@ -302,11 +445,17 @@ public sealed partial class SchemaReader
         }
         var idList = string.Join(", ", queryIds);
 
-        var (plans, planCount) = ReadHistoryPlans(conn, idList, days, store.MajorVersion);
+        var (plans, planCount, executionsByPlan) = ReadHistoryPlans(conn, idList, days, store.MajorVersion);
         var (rows, truncated) = ReadHistoryRows(conn, idList, days, bucket, store.ServerOffset, granularity.ToLowerInvariant());
-        var waits = ReadHistoryWaits(conn, idList, days, plans);
+        var waits = ReadHistoryWaits(conn, idList, days, executionsByPlan);
 
-        var notes = new List<string>(store.Notes) { RecompileNote };
+        var notes = new List<string>(store.Notes) { RecompileNote, WindowNote };
+        if (planCount > plans.Count)
+            notes.Add($"The query has {planCount} plans; 'plans' shows the {plans.Count} that ran most in the window, "
+                      + "while the rows and waits cover them all.");
+        if (truncated)
+            notes.Add($"Only the newest {MaxHistoryRows} rows fit, so the oldest buckets were left out: a shorter 'days' "
+                      + "or a coarser granularity shows the whole window.");
 
         return JsonSerializer.Serialize(new Dictionary<string, object?>
         {
@@ -317,7 +466,8 @@ public sealed partial class SchemaReader
             ["plans_shown"] = plans.Count,
             ["plans"] = plans,
             ["granularity"] = granularity.ToLowerInvariant(),
-            ["times"] = $"Bucket starts are in the server's time zone ({store.ServerOffset}).",
+            ["times"] = $"Bucket starts are in the server's current UTC offset ({store.ServerOffset}); buckets from "
+                        + "before a daylight saving change are not moved to the offset of their own day.",
             ["row_columns"] = HistoryRowColumns,
             ["row_count"] = rows.Count,
             ["rows_truncated"] = truncated,
@@ -327,6 +477,7 @@ public sealed partial class SchemaReader
         });
     }
 
+    /// <summary>The columns of a history row; executions counts every run, aborted and exceptions included.</summary>
     private static readonly string[] HistoryRowColumns =
     [
         "bucket_start", "plan_id", "executions", "aborted", "exceptions", "avg_duration_ms", "max_duration_ms",
@@ -351,7 +502,8 @@ public sealed partial class SchemaReader
                    CONVERT(bigint, cs.set_options),
                    cs.language_id,
                    cs.date_format,
-                   cs.date_first
+                   cs.date_first,
+                   q.object_id
             FROM sys.query_store_query q
             JOIN sys.query_store_query_text qt ON qt.query_text_id = q.query_text_id
             LEFT JOIN sys.query_context_settings cs ON cs.context_settings_id = q.context_settings_id
@@ -386,6 +538,7 @@ public sealed partial class SchemaReader
         {
             ["query_id"] = reader.GetInt64(0),
             ["object"] = QualifiedName(reader, 1, 2),
+            ["object_id"] = ModuleId(reader, 15),
             ["query_hash"] = reader.IsDBNull(3) ? null : reader.GetString(3),
             ["parameterization"] = reader.IsDBNull(4) ? null : reader.GetString(4),
             ["count_compiles"] = reader.IsDBNull(5) ? null : reader.GetValue(5),
@@ -398,7 +551,11 @@ public sealed partial class SchemaReader
         };
     }
 
-    private (List<Dictionary<string, object?>> Plans, int Count) ReadHistoryPlans(
+    /// <summary>
+    /// The query's plans, the most executed in the window first and at most <see cref="MaxHistoryPlans"/> of them,
+    /// with the count of all of them and the executions of each, which the waits divide by.
+    /// </summary>
+    private (List<Dictionary<string, object?>> Plans, int Count, Dictionary<long, long> Executions) ReadHistoryPlans(
         SqlConnection conn, string idList, int days, int majorVersion)
     {
         var planType = majorVersion >= 16 ? "p.plan_type_desc" : "CAST(NULL AS nvarchar(60))";
@@ -431,20 +588,24 @@ public sealed partial class SchemaReader
                        CAST(MAX(rs.max_duration) AS float) / 1000.0 AS max_duration_ms
                 FROM sys.query_store_runtime_stats rs
                 JOIN sys.query_store_runtime_stats_interval i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
-                WHERE rs.plan_id = p.plan_id AND i.start_time >= @windowStart
+                WHERE rs.plan_id = p.plan_id AND i.end_time > @windowStart
             ) w
             WHERE p.query_id IN ({idList})
-            ORDER BY ISNULL(w.executions, 0) DESC, p.last_execution_time DESC;
+            ORDER BY ISNULL(w.executions, 0) DESC, p.last_execution_time DESC, p.plan_id;
             """);
         cmd.Parameters.AddWithValue("@days", days);
 
         var plans = new List<Dictionary<string, object?>>();
+        var executions = new Dictionary<long, long>();
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
         {
+            var planId = reader.GetInt64(0);
+            var planExecutions = reader.IsDBNull(17) ? 0L : Convert.ToInt64(reader.GetValue(17), CultureInfo.InvariantCulture);
+            executions[planId] = planExecutions;
             plans.Add(new Dictionary<string, object?>
             {
-                ["plan_id"] = reader.GetInt64(0),
+                ["plan_id"] = planId,
                 ["query_id"] = reader.GetInt64(1),
                 ["query_plan_hash"] = reader.IsDBNull(2) ? null : reader.GetString(2),
                 ["is_forced_plan"] = reader.GetBoolean(3),
@@ -461,7 +622,7 @@ public sealed partial class SchemaReader
                 ["last_execution_time"] = reader.IsDBNull(14) ? null : reader.GetValue(14),
                 ["avg_compile_duration_ms"] = reader.IsDBNull(15) ? null : Round2(reader.GetDouble(15)),
                 ["plan_type"] = reader.IsDBNull(16) ? null : reader.GetString(16),
-                ["executions_in_window"] = reader.IsDBNull(17) ? 0L : Convert.ToInt64(reader.GetValue(17), CultureInfo.InvariantCulture),
+                ["executions_in_window"] = planExecutions,
                 ["avg_duration_ms_in_window"] = reader.IsDBNull(18) ? null : Round2(reader.GetDouble(18)),
                 ["max_duration_ms_in_window"] = reader.IsDBNull(19) ? null : Round2(reader.GetDouble(19))
             });
@@ -469,9 +630,13 @@ public sealed partial class SchemaReader
 
         var count = plans.Count;
         if (plans.Count > MaxHistoryPlans) plans.RemoveRange(MaxHistoryPlans, plans.Count - MaxHistoryPlans);
-        return (plans, count);
+        return (plans, count, executions);
     }
 
+    /// <summary>
+    /// One row per bucket and plan, oldest first. When there are more than <see cref="MaxHistoryRows"/>, the newest
+    /// are the ones kept: a regression being looked into is recent.
+    /// </summary>
     private (List<object?[]> Rows, bool Truncated) ReadHistoryRows(
         SqlConnection conn, string idList, int days, string bucket, string offset, string granularity)
     {
@@ -480,7 +645,7 @@ public sealed partial class SchemaReader
             SELECT TOP (@limit)
                    b.bucket_start,
                    rs.plan_id,
-                   SUM(CASE WHEN rs.execution_type = 0 THEN rs.count_executions ELSE 0 END),
+                   SUM(rs.count_executions),
                    SUM(CASE WHEN rs.execution_type = 3 THEN rs.count_executions ELSE 0 END),
                    SUM(CASE WHEN rs.execution_type = 4 THEN rs.count_executions ELSE 0 END),
                    SUM(rs.avg_duration * rs.count_executions) / NULLIF(SUM(rs.count_executions), 0) / 1000.0,
@@ -497,9 +662,9 @@ public sealed partial class SchemaReader
             JOIN sys.query_store_runtime_stats_interval i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
             JOIN sys.query_store_plan p ON p.plan_id = rs.plan_id
             CROSS APPLY (SELECT {bucket} AS bucket_start) b
-            WHERE p.query_id IN ({idList}) AND i.start_time >= @windowStart
+            WHERE p.query_id IN ({idList}) AND i.end_time > @windowStart
             GROUP BY b.bucket_start, rs.plan_id
-            ORDER BY b.bucket_start, rs.plan_id;
+            ORDER BY b.bucket_start DESC, rs.plan_id DESC;
             """);
         cmd.Parameters.AddWithValue("@days", days);
         cmd.Parameters.AddWithValue("@limit", MaxHistoryRows + 1);
@@ -524,11 +689,12 @@ public sealed partial class SchemaReader
 
         var truncated = rows.Count > MaxHistoryRows;
         if (truncated) rows.RemoveRange(MaxHistoryRows, rows.Count - MaxHistoryRows);
+        rows.Reverse();
         return (rows, truncated);
     }
 
     private List<Dictionary<string, object?>> ReadHistoryWaits(
-        SqlConnection conn, string idList, int days, List<Dictionary<string, object?>> plans)
+        SqlConnection conn, string idList, int days, Dictionary<long, long> executions)
     {
         using var cmd = CreateCommand(conn, $"""
             DECLARE @windowStart datetimeoffset = DATEADD(DAY, -@days, SYSDATETIMEOFFSET());
@@ -536,14 +702,13 @@ public sealed partial class SchemaReader
             FROM sys.query_store_wait_stats ws
             JOIN sys.query_store_runtime_stats_interval i ON i.runtime_stats_interval_id = ws.runtime_stats_interval_id
             JOIN sys.query_store_plan p ON p.plan_id = ws.plan_id
-            WHERE p.query_id IN ({idList}) AND i.start_time >= @windowStart
+            WHERE p.query_id IN ({idList}) AND i.end_time > @windowStart
             GROUP BY ws.plan_id, ws.wait_category_desc
             HAVING SUM(ws.total_query_wait_time_ms) > 0
             ORDER BY ws.plan_id, total_ms DESC;
             """);
         cmd.Parameters.AddWithValue("@days", days);
 
-        var executions = plans.ToDictionary(p => (long)p["plan_id"]!, p => (long)p["executions_in_window"]!);
         var byPlan = new Dictionary<long, List<Dictionary<string, object?>>>();
         using (var reader = cmd.ExecuteReader())
         {
@@ -582,12 +747,13 @@ public sealed partial class SchemaReader
                 "Use 'duration', 'cpu', 'logical_reads' or 'physical_reads'.",
                 new { metric = "duration" });
 
-        // Each ordering keeps only the queries it is about: slower than before, unstable, or with more than one plan.
+        // Each ordering keeps only the queries it is about: heavier than before, unstable, or with more than one plan.
         var (filter, order) = orderBy.ToLowerInvariant() switch
         {
-            "regression" => ("AND history_n >= @minExecutions AND recent_avg > history_avg", "(recent_avg - history_avg) * recent_n DESC"),
-            "variation" => ("AND variation IS NOT NULL", "variation DESC, recent_n DESC"),
-            "plan_count" => ("AND plan_count >= 2", "plan_count DESC, recent_sum DESC"),
+            "regression" => ("AND history_n >= @minExecutions AND recent_avg > history_avg",
+                             "(recent_avg - history_avg) * recent_n DESC, query_id"),
+            "variation" => ("AND variation IS NOT NULL", "variation DESC, recent_n DESC, query_id"),
+            "plan_count" => ("AND plan_count >= 2", "plan_count DESC, recent_sum DESC, query_id"),
             _ => throw new ToolInputException(
                 $"'{orderBy}' is not an ordering this tool knows.",
                 "Use 'regression', 'variation' or 'plan_count'.",
@@ -597,13 +763,20 @@ public sealed partial class SchemaReader
         using var conn = OpenConnection();
         var store = OpenQueryStore(conn);
 
+        // "Now" is read once, so that the ranking and the details that follow it split the intervals alike.
+        DateTimeOffset recentStart;
+        using (var cmd = CreateCommand(conn, "SELECT DATEADD(HOUR, -@recentHours, SYSDATETIMEOFFSET());"))
+        {
+            cmd.Parameters.AddWithValue("@recentHours", recentHours);
+            recentStart = (DateTimeOffset)cmd.ExecuteScalar()!;
+        }
+        var historyStart = recentStart.AddDays(-historyDays);
+
         var ranked = new List<Dictionary<string, object?>>();
         using (var cmd = CreateCommand(conn, $"""
-            DECLARE @recentStart datetimeoffset = DATEADD(HOUR, -@recentHours, SYSDATETIMEOFFSET());
-            DECLARE @historyStart datetimeoffset = DATEADD(DAY, -@historyDays, @recentStart);
             WITH runs AS (
-                SELECT p.query_id, rs.plan_id,
-                       CASE WHEN i.start_time >= @recentStart THEN 1 ELSE 0 END AS recent,
+                SELECT {store.QueryOf("p")} AS query_id, rs.plan_id,
+                       CASE WHEN i.end_time > @recentStart THEN 1 ELSE 0 END AS recent,
                        CAST(rs.count_executions AS float) AS n,
                        rs.{m.Average} AS m,
                        CAST(rs.{m.Maximum} AS float) AS mx,
@@ -612,7 +785,8 @@ public sealed partial class SchemaReader
                 FROM sys.query_store_runtime_stats rs
                 JOIN sys.query_store_runtime_stats_interval i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
                 JOIN sys.query_store_plan p ON p.plan_id = rs.plan_id
-                WHERE i.start_time >= @historyStart
+                {store.VariantJoin("p")}
+                WHERE i.end_time > @historyStart
             ),
             agg AS (
                 SELECT query_id,
@@ -621,6 +795,7 @@ public sealed partial class SchemaReader
                        MAX(CASE WHEN recent = 1 THEN mx END) AS recent_max,
                        SUM(CASE WHEN recent = 0 THEN n ELSE 0 END) AS history_n,
                        SUM(CASE WHEN recent = 0 THEN n * m ELSE 0 END) AS history_sum,
+                       MAX(CASE WHEN recent = 0 THEN mx END) AS history_max,
                        SUM(CASE WHEN recent = 1 AND execution_type <> 0 THEN n ELSE 0 END) AS recent_failed,
                        COUNT(DISTINCT plan_id) AS plan_count,
                        SUM(n) AS all_n,
@@ -640,15 +815,16 @@ public sealed partial class SchemaReader
                 FROM agg
             )
             SELECT TOP (@limit)
-                   query_id, recent_n, recent_avg, recent_max, history_n, history_avg, recent_failed, plan_count, variation
+                   query_id, recent_n, recent_avg, recent_max, history_n, history_avg, history_max, recent_failed,
+                   plan_count, variation
             FROM scored
             WHERE recent_n >= @minExecutions
               {filter}
             ORDER BY {order};
             """))
         {
-            cmd.Parameters.AddWithValue("@recentHours", recentHours);
-            cmd.Parameters.AddWithValue("@historyDays", historyDays);
+            cmd.Parameters.Add(new SqlParameter("@recentStart", System.Data.SqlDbType.DateTimeOffset) { Value = recentStart });
+            cmd.Parameters.Add(new SqlParameter("@historyStart", System.Data.SqlDbType.DateTimeOffset) { Value = historyStart });
             cmd.Parameters.AddWithValue("@minExecutions", (double)minExecutions);
             cmd.Parameters.AddWithValue("@limit", top + 1);
             using var reader = cmd.ExecuteReader();
@@ -665,20 +841,21 @@ public sealed partial class SchemaReader
                     ["recent_max"] = Round2(Value(3) * m.Scale),
                     ["history_executions"] = (long)(Value(4) ?? 0),
                     ["history_avg"] = Round2(historyAvg),
+                    ["history_max"] = Round2(Value(6) * m.Scale),
                     ["regression_ratio"] = recentAvg is not null && historyAvg is > 0 ? Round2(recentAvg / historyAvg) : null,
                     ["additional_total"] = recentAvg is not null && historyAvg is not null
                         ? Round2((recentAvg - historyAvg) * (Value(1) ?? 0))
                         : null,
-                    ["recent_failed_executions"] = (long)(Value(6) ?? 0),
-                    ["plan_count"] = reader.GetInt32(7),
-                    ["variation"] = Round2(Value(8))
+                    ["recent_failed_executions"] = (long)(Value(7) ?? 0),
+                    ["plan_count"] = reader.GetInt32(8),
+                    ["variation"] = Round2(Value(9))
                 });
             }
         }
 
         var truncated = ranked.Count > top;
         if (truncated) ranked.RemoveRange(top, ranked.Count - top);
-        if (ranked.Count > 0) AddRegressionDetails(conn, ranked, recentHours, historyDays, m);
+        if (ranked.Count > 0) AddRegressionDetails(conn, store, ranked, recentStart, historyStart, m);
 
         return JsonSerializer.Serialize(new Dictionary<string, object?>
         {
@@ -687,11 +864,13 @@ public sealed partial class SchemaReader
             ["unit"] = m.Unit,
             ["recent_window_hours"] = recentHours,
             ["history_window_days"] = historyDays,
+            ["recent_window_start"] = FormatTime(recentStart),
+            ["history_window_start"] = FormatTime(historyStart),
             ["order_by"] = orderBy.ToLowerInvariant(),
             ["query_count"] = ranked.Count,
             ["truncated"] = truncated,
             ["queries"] = ranked,
-            ["notes"] = store.Notes
+            ["notes"] = new List<string>(store.Notes) { WindowNote }
         });
     }
 
@@ -700,41 +879,42 @@ public sealed partial class SchemaReader
     /// and which were compiled within the recent window.
     /// </summary>
     private void AddRegressionDetails(
-        SqlConnection conn, List<Dictionary<string, object?>> ranked, int recentHours, int historyDays, RegressionMetric m)
+        SqlConnection conn, QueryStoreState store, List<Dictionary<string, object?>> ranked,
+        DateTimeOffset recentStart, DateTimeOffset historyStart, RegressionMetric m)
     {
         var idList = string.Join(", ", ranked.Select(r => (long)r["query_id"]!));
 
-        var texts = new Dictionary<long, (string? Object, string? Text, object? Length)>();
+        var texts = new Dictionary<long, (string? Object, long? ObjectId, string? Text, object? Length)>();
         using (var cmd = CreateCommand(conn, $"""
             SELECT q.query_id, OBJECT_SCHEMA_NAME(q.object_id), OBJECT_NAME(q.object_id),
-                   LEFT(qt.query_sql_text, {ListedTextLength}), LEN(qt.query_sql_text)
+                   LEFT(qt.query_sql_text, {ListedTextLength}), LEN(qt.query_sql_text), q.object_id
             FROM sys.query_store_query q
             JOIN sys.query_store_query_text qt ON qt.query_text_id = q.query_text_id
             WHERE q.query_id IN ({idList});
             """))
         using (var reader = cmd.ExecuteReader())
             while (reader.Read())
-                texts[reader.GetInt64(0)] = (QualifiedName(reader, 1, 2), reader.IsDBNull(3) ? null : reader.GetString(3),
+                texts[reader.GetInt64(0)] = (QualifiedName(reader, 1, 2), ModuleId(reader, 5),
+                                             reader.IsDBNull(3) ? null : reader.GetString(3),
                                              reader.IsDBNull(4) ? null : reader.GetValue(4));
 
         var plans = new List<(long Query, long Plan, bool Recent, long Executions, double? Avg, bool CompiledRecently)>();
         using (var cmd = CreateCommand(conn, $"""
-            DECLARE @recentStart datetimeoffset = DATEADD(HOUR, -@recentHours, SYSDATETIMEOFFSET());
-            DECLARE @historyStart datetimeoffset = DATEADD(DAY, -@historyDays, @recentStart);
-            SELECT p.query_id, rs.plan_id,
-                   CASE WHEN i.start_time >= @recentStart THEN 1 ELSE 0 END AS recent,
+            SELECT {store.QueryOf("p")}, rs.plan_id,
+                   CASE WHEN i.end_time > @recentStart THEN 1 ELSE 0 END AS recent,
                    SUM(rs.count_executions),
                    SUM(rs.{m.Average} * rs.count_executions) / NULLIF(SUM(rs.count_executions), 0),
                    CASE WHEN MIN(p.initial_compile_start_time) >= @recentStart THEN 1 ELSE 0 END
             FROM sys.query_store_runtime_stats rs
             JOIN sys.query_store_runtime_stats_interval i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
             JOIN sys.query_store_plan p ON p.plan_id = rs.plan_id
-            WHERE p.query_id IN ({idList}) AND i.start_time >= @historyStart
-            GROUP BY p.query_id, rs.plan_id, CASE WHEN i.start_time >= @recentStart THEN 1 ELSE 0 END;
+            {store.VariantJoin("p")}
+            WHERE {store.QueryOf("p")} IN ({idList}) AND i.end_time > @historyStart
+            GROUP BY {store.QueryOf("p")}, rs.plan_id, CASE WHEN i.end_time > @recentStart THEN 1 ELSE 0 END;
             """))
         {
-            cmd.Parameters.AddWithValue("@recentHours", recentHours);
-            cmd.Parameters.AddWithValue("@historyDays", historyDays);
+            cmd.Parameters.Add(new SqlParameter("@recentStart", System.Data.SqlDbType.DateTimeOffset) { Value = recentStart });
+            cmd.Parameters.Add(new SqlParameter("@historyStart", System.Data.SqlDbType.DateTimeOffset) { Value = historyStart });
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
                 plans.Add((reader.GetInt64(0), reader.GetInt64(1), reader.GetInt32(2) == 1,
@@ -749,18 +929,19 @@ public sealed partial class SchemaReader
             if (texts.TryGetValue(id, out var t))
             {
                 row["object"] = t.Object;
+                row["object_id"] = t.ObjectId;
                 row["query_text"] = t.Text;
                 row["query_text_length"] = t.Length;
             }
 
             var mine = plans.Where(p => p.Query == id).ToList();
             object Window(bool recent) => mine.Where(p => p.Recent == recent)
-                .OrderByDescending(p => p.Executions)
+                .OrderByDescending(p => p.Executions).ThenBy(p => p.Plan)
                 .Select(p => new { plan_id = p.Plan, executions = p.Executions, avg = Round2(p.Avg) })
                 .ToList();
 
-            var recentTop = mine.Where(p => p.Recent).OrderByDescending(p => p.Executions).FirstOrDefault();
-            var historyTop = mine.Where(p => !p.Recent).OrderByDescending(p => p.Executions).FirstOrDefault();
+            var recentTop = mine.Where(p => p.Recent).OrderByDescending(p => p.Executions).ThenBy(p => p.Plan).FirstOrDefault();
+            var historyTop = mine.Where(p => !p.Recent).OrderByDescending(p => p.Executions).ThenBy(p => p.Plan).FirstOrDefault();
 
             row["recent_plans"] = Window(recent: true);
             row["history_plans"] = Window(recent: false);
@@ -779,7 +960,7 @@ public sealed partial class SchemaReader
         CheckRange(maxOperators, 1, 200, "max_operators", 40);
 
         using var conn = OpenConnection();
-        var store = OpenQueryStore(conn, requireOn: false);
+        var store = OpenQueryStore(conn);
 
         string? planXml;
         Dictionary<string, object?> source;
@@ -810,7 +991,8 @@ public sealed partial class SchemaReader
                 ["last_execution_time"] = reader.IsDBNull(5) ? null : reader.GetValue(5),
                 ["note"] = "The compiled parameter values and the statistics below are those of the compilation that "
                            + "recorded this plan, which can be older than last_compile_start_time: a recompilation that "
-                           + "produces the same plan does not replace them."
+                           + "produces the same plan does not replace them. The Query Store keeps the estimated plan, "
+                           + "so nothing measured at run time (actual rows, spills, memory grant warnings) is in it."
             };
         }
 
@@ -845,6 +1027,17 @@ public sealed partial class SchemaReader
             : reader.IsDBNull(schemaOrdinal)
                 ? reader.GetString(nameOrdinal)
                 : $"{reader.GetString(schemaOrdinal)}.{reader.GetString(nameOrdinal)}";
+
+    /// <summary>The module that ran a query, which stays known when its name is hidden; null for a query outside any module.</summary>
+    private static long? ModuleId(SqlDataReader reader, int ordinal)
+    {
+        if (reader.IsDBNull(ordinal)) return null;
+        var id = Convert.ToInt64(reader.GetValue(ordinal), CultureInfo.InvariantCulture);
+        return id == 0 ? null : id;
+    }
+
+    private static string FormatTime(DateTimeOffset value) =>
+        value.ToString("yyyy-MM-dd'T'HH:mm:sszzz", CultureInfo.InvariantCulture);
 
     private static double? Round2(double? value) => value is null ? null : Math.Round(value.Value, 2);
 }
