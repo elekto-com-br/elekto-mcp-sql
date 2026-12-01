@@ -510,6 +510,40 @@ public class QueryStoreSchemaReaderTests
         }
     }
 
+    /// <remarks>
+    /// HAS_PERMS_BY_NAME answers 0 for a view that does not exist, as for sys.query_store_query_variant before
+    /// SQL Server 2022: 2.4.0 read that as a DENY, and every Query Store tool failed on SQL Server 2017 and 2019.
+    /// A name no version has stands in for that view here, so that the test fails on every version if it comes back.
+    /// </remarks>
+    [Test]
+    public void DeniedViews_LeaveOutAViewThisServerLacks_AndStillNameADeniedOne()
+    {
+        if (_db.RestrictedLoginsUnavailable is not null) Assert.Ignore(_db.RestrictedLoginsUnavailable);
+
+        using var owner = new SqlConnection(_db.ConnectionString);
+        owner.Open();
+        Execute(owner, $"DENY SELECT ON sys.query_store_query_text TO [{TestDatabase.ViewerLogin}];");
+        try
+        {
+            var asOwner = Owner.DeniedViews(owner, ["query_store_plan", "query_store_view_no_version_has"]);
+
+            using var viewer = new SqlConnection(new SqlConnectionStringBuilder(_db.ConnectionString) { Pooling = false }.ConnectionString);
+            viewer.Open();
+            Execute(viewer, $"EXECUTE AS LOGIN = '{TestDatabase.ViewerLogin}';");
+            var asViewer = Owner.DeniedViews(viewer, ["query_store_query_text", "query_store_view_no_version_has"]);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(asOwner, Is.Empty);
+                Assert.That(asViewer, Is.EqualTo(new[] { "query_store_query_text" }));
+            });
+        }
+        finally
+        {
+            Execute(owner, $"REVOKE SELECT ON sys.query_store_query_text FROM [{TestDatabase.ViewerLogin}];");
+        }
+    }
+
     private static JsonElement QueryStoreArea(JsonElement report) =>
         report.GetProperty("tools").EnumerateArray().Single(t => t.GetProperty("area").GetString() == "query_store");
 
