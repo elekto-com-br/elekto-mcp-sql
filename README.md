@@ -803,9 +803,12 @@ server version.
   `where` (`OPENROWSET`, `OPENDATASOURCE`, `OPENQUERY`, names in four parts, the functions below,
   `NEXT VALUE FOR`), for variables, local temporary tables (`#name`) and table variables, which do not
   exist where it is compiled, and beyond 32,768 characters. A global temporary table (`##name`) is
-  accepted: every session sees it while the one that created it lasts. `parameters` is never sent at all: the parser reads it as
-  the values of an `EXEC`, only literals are accepted, and each is converted to its parameter's
-  declared type, refused if the conversion would change it, and passed as a typed parameter.
+  accepted: every session sees it while the one that created it lasts. `parameters` is never sent at
+  all: the parser reads it as the values of an `EXEC`, only literals are accepted, and each is
+  converted to its parameter's declared type, refused if the conversion would change it, and passed
+  as a typed parameter. A text parameter takes only a value in quotes: an `EXEC` reads `007` as a
+  number and passes `'7'`, and `0x41` as binary and passes `'A'`, so an unquoted value is refused
+  rather than compiled for another one.
 - `query_table` builds SQL internally from validated parameters. Identifiers (table, schema,
   columns) are validated against a regular expression before being composed into SQL.
 - `where` and `order_by` are accepted as free text, for flexibility, but not as just any text.

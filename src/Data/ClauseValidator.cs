@@ -450,7 +450,7 @@ internal static class ClauseValidator
     {
         NullLiteral => new ProcedureArgument(name, ProcedureArgumentKind.Null, null),
         DefaultLiteral => new ProcedureArgument(name, ProcedureArgumentKind.Default, null),
-        StringLiteral text => new ProcedureArgument(name, ProcedureArgumentKind.Value, text.Value),
+        StringLiteral text => new ProcedureArgument(name, ProcedureArgumentKind.Value, WithoutLineContinuations(text.Value), Quoted: true),
         IntegerLiteral or NumericLiteral or RealLiteral or MoneyLiteral or BinaryLiteral =>
             new ProcedureArgument(name, ProcedureArgumentKind.Value, Number((Literal)value)),
         UnaryExpression { UnaryExpressionType: UnaryExpressionType.Negative, Expression: IntegerLiteral or NumericLiteral or RealLiteral or MoneyLiteral } negative =>
@@ -476,6 +476,8 @@ internal static class ClauseValidator
     /// </summary>
     private static string Number(Literal literal)
     {
+        // SQL Server reads a binary literal with an odd number of digits as if it began with a 0: 0xABC is 0x0ABC.
+        if (literal is BinaryLiteral) return literal.Value.Length % 2 == 1 ? "0x0" + literal.Value[2..] : literal.Value;
         if (literal is not MoneyLiteral) return literal.Value;
 
         var start = 0;
@@ -487,6 +489,14 @@ internal static class ClauseValidator
 
     /// <summary>The number with its sign turned, as a minus written before a literal turns it: -$-3 is 3.</summary>
     private static string Negated(string number) => number.StartsWith('-') ? number[1..] : "-" + number;
+
+    /// <summary>
+    /// A string literal's characters as SQL Server keeps them: it drops a backslash at the end of a line together with
+    /// the line break, so 'PETR\ and 4' on the next line is PETR4 (measured on SQL Server 2025), while the parser keeps
+    /// both.
+    /// </summary>
+    private static string WithoutLineContinuations(string value) =>
+        value.Replace("\\\r\n", "", StringComparison.Ordinal).Replace("\\\n", "", StringComparison.Ordinal);
 
     private static void CheckSingleSelect(string sql)
     {
@@ -745,7 +755,11 @@ internal enum ProcedureArgumentKind { Value, Null, Default }
 /// The value as SQL Server reads the literal: a string's characters without its quotes, a number or a 0x
 /// hexadecimal as written; null for NULL and DEFAULT.
 /// </param>
-internal sealed record ProcedureArgument(string? Name, ProcedureArgumentKind Kind, string? Text);
+/// <param name="Quoted">
+/// Whether the value was a string in quotes. Only then is its text the value an EXEC would pass to a text parameter:
+/// SQL Server reads 007 as the number 7, and passes '7'.
+/// </param>
+internal sealed record ProcedureArgument(string? Name, ProcedureArgumentKind Kind, string? Text, bool Quoted = false);
 
 /// <summary>
 /// The names a clause holds, for the check only SQL Server can make: whether it reads any of them as

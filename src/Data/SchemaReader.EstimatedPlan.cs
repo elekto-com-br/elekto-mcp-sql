@@ -613,6 +613,14 @@ public sealed partial class SchemaReader
             case ProcedureArgumentKind.Value when parameter.TakesValue:
                 var comparison = CompareAs(parameter.BaseType, parameter.Declaration, parameter.Scale, collation: null)!;
                 var text = argument!.Text!;
+                // An EXEC reads an unquoted value as a number or as binary, and passes the text of that to a text
+                // parameter: 007 as '7', 0x41 as 'A'. Refused rather than guessed at.
+                if (comparison.Family == KeyFamily.Text && !argument.Quoted)
+                    throw new ToolInputException(
+                        $"'parameters' gives {parameter.Name}, of type {parameter.Shown}, the value {text} without quotes.",
+                        $"Put text in quotes, as in {parameter.Name} = '{text}'. Without them SQL Server reads the value as "
+                        + "a number or as binary first, and passes the text of that: 007 would arrive as '7', and 0x41 as 'A'.",
+                        new { parameters = $"{parameter.Name} = '{text}'" });
                 var typed = ConvertValue(conn, text, comparison, ConversionUse.Parameter(parameter.Name));
                 // Text and binary go as written, which the conversion showed SQL Server keeps whole (it echoes at most
                 // 8,000 bytes of a (max) value); the rest as SQL Server read them.

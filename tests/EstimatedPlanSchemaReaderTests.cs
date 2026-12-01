@@ -89,6 +89,7 @@ public class EstimatedPlanSchemaReaderTests
         Execute(conn, "CREATE PROCEDURE dbo.QuoteByHash @h VARBINARY(16) AS SELECT COUNT(*) FROM dbo.Quote WHERE CAST(QuoteId AS VARBINARY(16)) = @h;");
         Execute(conn, "CREATE PROCEDURE dbo.QuoteCached @d DATE AS SELECT COUNT(*) FROM dbo.Quote WHERE ReferenceDate = @d;");
         Execute(conn, "CREATE PROCEDURE dbo.QuoteWithStamp @id INT, @stamp TIMESTAMP AS SELECT COUNT(*) FROM dbo.Quote WHERE QuoteId = @id;");
+        Execute(conn, "CREATE PROCEDURE dbo.QuoteByCode @code VARCHAR(10) AS SELECT COUNT(*) FROM dbo.Quote WHERE CAST(SecurityId AS VARCHAR(10)) = @code;");
         Execute(conn, $"""
             DECLARE @sql nvarchar(max) = N'CREATE PROCEDURE dbo.LongProc @d DATE AS SET NOCOUNT ON;' + CHAR(10);
             DECLARE @i int = 1;
@@ -291,6 +292,29 @@ public class EstimatedPlanSchemaReaderTests
             Assert.That(CompiledValues(plan.GetProperty("statements")[0])["@h"], Is.EqualTo("0x01"));
         });
     }
+
+    [Test]
+    public void Procedure_BinaryWithAnOddNumberOfDigits_IsPassedAsSqlServerReadsIt() =>
+        Assert.That(Passed(Plan("QuoteByHash", "@h = 0xABC"), "@h").GetProperty("value").GetString(), Is.EqualTo("0x0ABC"));
+
+    /// <remarks>SQL Server reads 007, unquoted, as the number 7, so an EXEC would pass '7'.</remarks>
+    [TestCase("007", TestName = "Procedure_TextParameterGivenAnUnquotedNumber_IsRefused")]
+    [TestCase("0x41", TestName = "Procedure_TextParameterGivenUnquotedBinary_IsRefused")]
+    public void Procedure_TextParameterGivenAnUnquotedValue_IsRefused_AndToldToQuoteIt(string value)
+    {
+        var ex = Assert.Throws<ToolInputException>(() => Plan("QuoteByCode", $"@code = {value}"));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(ex!.Message, Does.Contain("without quotes"));
+            Assert.That(ex.Hint, Does.StartWith($"Put text in quotes, as in @code = '{value}'."));
+        });
+    }
+
+    [Test]
+    public void Procedure_TextParameterGivenAQuotedValue_IsCompiledForItAsWritten() =>
+        Assert.That(CompiledValues(Plan("QuoteByCode", "@code = '007'").GetProperty("statements")[0])["@code"],
+            Is.EqualTo("'007'"));
 
     [Test]
     public void Procedure_BinaryValueThatDoesNotConvert_IsToldHowToWriteOneForAParameter()

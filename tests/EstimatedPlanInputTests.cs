@@ -174,7 +174,7 @@ public class EstimatedPlanInputTests
 
         Assert.That(arguments, Is.EqualTo(new[]
         {
-            new ProcedureArgument("@d", ProcedureArgumentKind.Value, "2026-11-27"),
+            new ProcedureArgument("@d", ProcedureArgumentKind.Value, "2026-11-27", Quoted: true),
             new ProcedureArgument("@book", ProcedureArgumentKind.Value, "3")
         }));
     }
@@ -186,7 +186,7 @@ public class EstimatedPlanInputTests
 
         Assert.That(arguments, Is.EqualTo(new[]
         {
-            new ProcedureArgument(null, ProcedureArgumentKind.Value, "2026-11-27"),
+            new ProcedureArgument(null, ProcedureArgumentKind.Value, "2026-11-27", Quoted: true),
             new ProcedureArgument(null, ProcedureArgumentKind.Value, "3"),
             new ProcedureArgument("@x", ProcedureArgumentKind.Value, "-1.5")
         }));
@@ -200,14 +200,14 @@ public class EstimatedPlanInputTests
 
         Assert.That(arguments, Is.EqualTo(new[]
         {
-            new ProcedureArgument("@a", ProcedureArgumentKind.Value, "Itaú"),
+            new ProcedureArgument("@a", ProcedureArgumentKind.Value, "Itaú", Quoted: true),
             new ProcedureArgument("@b", ProcedureArgumentKind.Value, "0xAB01"),
             new ProcedureArgument("@c", ProcedureArgumentKind.Value, "12.50"),
             new ProcedureArgument("@e", ProcedureArgumentKind.Value, "1e3"),
             new ProcedureArgument("@f", ProcedureArgumentKind.Null, null),
             new ProcedureArgument("@g", ProcedureArgumentKind.Default, null),
             new ProcedureArgument("@h", ProcedureArgumentKind.Value, "-7"),
-            new ProcedureArgument("@j", ProcedureArgumentKind.Value, "it's"),
+            new ProcedureArgument("@j", ProcedureArgumentKind.Value, "it's", Quoted: true),
             new ProcedureArgument("@k", ProcedureArgumentKind.Value, "-3")
         }));
     }
@@ -220,10 +220,23 @@ public class EstimatedPlanInputTests
     public void Parameters_SignedMoney_IsReadAsSqlServerReadsIt(string parameters, string expected) =>
         Assert.That(ClauseValidator.RequireArgumentList(parameters).Single().Text, Is.EqualTo(expected));
 
+    /// <remarks>
+    /// Measured on SQL Server 2025: 0xABC is 0x0ABC, and a backslash at the end of a line inside a string is dropped
+    /// with the line break, so 'PETR\ and 4' on the next line is PETR4.
+    /// </remarks>
+    [TestCase("@a = 0xABC", "0x0ABC", false, TestName = "Parameters_BinaryWithAnOddNumberOfDigits_GetsItsLeadingZero")]
+    [TestCase("@a = 'PETR\\\n4'", "PETR4", true, TestName = "Parameters_BackslashAtTheEndOfALine_IsDroppedWithTheLineBreak")]
+    [TestCase("@a = 'PETR\\\r\n4'", "PETR4", true, TestName = "Parameters_BackslashBeforeACarriageReturn_IsDroppedWithTheLineBreak")]
+    [TestCase("@a = 'C:\\dir\\file'", "C:\\dir\\file", true, TestName = "Parameters_BackslashInsideALine_IsKept")]
+    [TestCase("@a = 007", "007", false, TestName = "Parameters_UnquotedNumber_IsMarkedAsUnquoted")]
+    public void Parameters_Literal_IsReadAsSqlServerReadsIt(string parameters, string expected, bool quoted) =>
+        Assert.That(ClauseValidator.RequireArgumentList(parameters).Single(),
+            Is.EqualTo(new ProcedureArgument("@a", ProcedureArgumentKind.Value, expected, quoted)));
+
     [Test]
     public void Parameters_WithAComment_KeepTheValueOnly() =>
         Assert.That(ClauseValidator.RequireArgumentList("@a = 'x' -- the code"),
-            Is.EqualTo(new[] { new ProcedureArgument("@a", ProcedureArgumentKind.Value, "x") }));
+            Is.EqualTo(new[] { new ProcedureArgument("@a", ProcedureArgumentKind.Value, "x", Quoted: true) }));
 
     [TestCase("EXEC dbo.p @a = 1", TestName = "Parameters_Refuse_TheWholeExec")]
     [TestCase("@a = abc", TestName = "Parameters_Refuse_ABareWord")]

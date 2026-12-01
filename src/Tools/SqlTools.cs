@@ -596,7 +596,8 @@ public sealed class SqlTools
         string schema = "",
         [Description("The procedure's values as they follow its name in an EXEC, by name or in order: " +
                      "\"@referenceDate = '2026-11-27', @registerType = 'e'\". Literals only (text and dates in quotes, " +
-                     "numbers, 0x binary, NULL, DEFAULT); each is converted to its parameter's declared type and sent " +
+                     "numbers, 0x binary, NULL, DEFAULT; a text parameter takes only a value in quotes, since EXEC " +
+                     "would pass 007 as '7'); each is converted to its parameter's declared type and sent " +
                      "as a typed parameter, never as SQL, and a value the conversion would change is refused. A " +
                      "parameter left out takes its default (one without a default is an error), an OUTPUT one left " +
                      "out goes as NULL where its type can carry NULL, and a table-valued one cannot be given and " +
