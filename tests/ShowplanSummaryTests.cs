@@ -451,4 +451,233 @@ public class ShowplanSummaryTests
 
         Assert.That(spool.GetProperty("seek_predicate").GetString(), Is.EqualTo("A = [i].[Category]"));
     }
+
+    #region Many statements, as an estimated plan of a procedure has them
+
+    /// <summary>A statement that scans one table at the given cost, written as a procedure's plan writes it.</summary>
+    private static string Scan(string text, double cost, string table = "[dbo].[Item]") => $"""
+        <StmtSimple StatementText="{text}" StatementType="SELECT" StatementSubTreeCost="{cost.ToString(System.Globalization.CultureInfo.InvariantCulture)}">
+          <QueryPlan>
+            <RelOp NodeId="0" PhysicalOp="Table Scan" LogicalOp="Table Scan" EstimateRows="1"
+                   EstimatedTotalSubtreeCost="{cost.ToString(System.Globalization.CultureInfo.InvariantCulture)}">
+              <OutputList />
+              <TableScan Ordered="0"><Object Table="{table}" /></TableScan>
+            </RelOp>
+          </QueryPlan>
+        </StmtSimple>
+        """;
+
+    private static JsonElement Summary(IReadOnlyList<string> plans, int statement) =>
+        JsonSerializer.SerializeToElement(ShowplanSummary.Summarize(plans, 40, statement));
+
+    [Test]
+    public void Statements_AreNumberedInOrder_WithTheirShareOfTheWhole()
+    {
+        var statements = Summary(Scan("SELECT 1", 1) + Scan("SELECT 2", 3)).GetProperty("statements").EnumerateArray().ToList();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(statements.Select(s => s.GetProperty("statement_number").GetInt32()), Is.EqualTo(new[] { 1, 2 }));
+            Assert.That(statements.Select(s => s.GetProperty("cost_percent").GetDouble()), Is.EqualTo(new[] { 25.0, 75.0 }));
+        });
+    }
+
+    [Test]
+    public void OneStatementAlone_HasNoShareOfTheWhole() =>
+        Assert.That(Summary(Scan("SELECT 1", 1)).GetProperty("statements")[0].TryGetProperty("cost_percent", out _), Is.False);
+
+    [Test]
+    public void SemicolonThatEndedThePreviousStatement_IsLeftOutOfTheText()
+    {
+        var statement = Summary(Scan(";&#xa;  SELECT 2", 1)).GetProperty("statements")[0];
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(statement.GetProperty("statement_text").GetString(), Is.EqualTo("SELECT 2"));
+            Assert.That(statement.GetProperty("statement_text_length").GetInt32(), Is.EqualTo(8));
+        });
+    }
+
+    [Test]
+    public void StatementOfACalledProcedure_NamesTheProcedure()
+    {
+        var statements = Summary($"""
+            <StmtSimple StatementText="EXEC dbo.Inner @d" StatementType="EXECUTE PROC">
+              <StoredProc ProcName="dbo.Inner"><Statements>{Scan("SELECT COUNT(*) FROM dbo.Item", 1)}</Statements></StoredProc>
+            </StmtSimple>
+            {Scan("SELECT 1", 1)}
+            """).GetProperty("statements").EnumerateArray().ToList();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(statements, Has.Count.EqualTo(3));
+            Assert.That(statements[0].TryGetProperty("called_procedure", out _), Is.False, "the call itself");
+            Assert.That(statements[1].GetProperty("called_procedure").GetString(), Is.EqualTo("dbo.Inner"));
+            Assert.That(statements[2].TryGetProperty("called_procedure", out _), Is.False, "back in the caller");
+        });
+    }
+
+    [Test]
+    public void TemporaryTablesAndTableVariables_AreNamed_AndOtherTablesAreNot()
+    {
+        var statements = Summary(Scan("SELECT * FROM #t", 1, "[#t]") + Scan("SELECT * FROM @t", 1, "[@t]") + Scan("SELECT 1", 1)
+                                 + Scan("SELECT * FROM ##t", 1, "[##t]"))
+            .GetProperty("statements").EnumerateArray().ToList();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(statements[0].GetProperty("temporary_tables").EnumerateArray().Select(t => t.GetString()), Is.EqualTo(new[] { "#t" }));
+            Assert.That(statements[1].GetProperty("temporary_tables").EnumerateArray().Select(t => t.GetString()), Is.EqualTo(new[] { "@t" }));
+            Assert.That(statements[2].TryGetProperty("temporary_tables", out _), Is.False);
+            Assert.That(statements[3].TryGetProperty("temporary_tables", out _), Is.False, "a global temporary table other sessions fill");
+        });
+    }
+
+    [Test]
+    public void MoreStatementsThanTheLimit_KeepTheCostliestInOrder_AndIndexEveryOne()
+    {
+        // Statement i costs i, so the 20 costliest are the last 20.
+        var count = ShowplanSummary.MaxStatements + 5;
+        var summary = Summary(string.Concat(Enumerable.Range(1, count).Select(i => Scan($"SELECT {i}", i))));
+        var shown = summary.GetProperty("statements").EnumerateArray().Select(s => s.GetProperty("statement_number").GetInt32());
+        var index = summary.GetProperty("statement_index").EnumerateArray().ToList();
+        var columns = summary.GetProperty("statement_index_columns").EnumerateArray().Select(c => c.GetString()).ToList();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(summary.GetProperty("statement_count").GetInt32(), Is.EqualTo(count));
+            Assert.That(summary.GetProperty("statements_shown").GetInt32(), Is.EqualTo(ShowplanSummary.MaxStatements));
+            Assert.That(summary.GetProperty("statements_truncated").GetBoolean(), Is.True);
+            Assert.That(shown, Is.EqualTo(Enumerable.Range(6, ShowplanSummary.MaxStatements)));
+            Assert.That(index, Has.Count.EqualTo(count));
+            Assert.That(index[0][columns.IndexOf("statement_text")].GetString(), Is.EqualTo("SELECT 1"));
+            Assert.That(index[^1][columns.IndexOf("statement_number")].GetInt32(), Is.EqualTo(count));
+        });
+    }
+
+    [Test]
+    public void StatementAskedForByNumber_ComesAlone()
+    {
+        var summary = Summary([Showplan(Scan("SELECT 1", 1) + Scan("SELECT 2", 2) + Scan("SELECT 3", 3))], statement: 2);
+        var statements = summary.GetProperty("statements").EnumerateArray().ToList();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(summary.GetProperty("statement_count").GetInt32(), Is.EqualTo(3));
+            Assert.That(summary.GetProperty("statement").GetInt32(), Is.EqualTo(2));
+            Assert.That(summary.GetProperty("statements_truncated").GetBoolean(), Is.False);
+            Assert.That(statements.Single().GetProperty("statement_text").GetString(), Is.EqualTo("SELECT 2"));
+        });
+    }
+
+    [Test]
+    public void StatementPastTheLast_IsRefused()
+    {
+        var ex = Assert.Throws<ToolInputException>(() => ShowplanSummary.Summarize([Showplan(Scan("SELECT 1", 1))], 40, 2));
+
+        Assert.That(ex!.Message, Is.EqualTo("'statement' is 2, and the plan holds 1 statements."));
+    }
+
+    [Test]
+    public void SeveralPlanDocuments_AreNumberedAcrossThem()
+    {
+        var statements = Summary([Showplan(Scan("SELECT 1", 1)), Showplan(Scan("SELECT 2", 1))], statement: 0)
+            .GetProperty("statements").EnumerateArray().ToList();
+
+        Assert.That(statements.Select(s => s.GetProperty("statement_text").GetString()), Is.EqualTo(new[] { "SELECT 1", "SELECT 2" }));
+    }
+
+    [Test]
+    public void StatisticsUpdatedSince_FindsTheOnesUpdatedFromTheMomentTheCompilationBegan()
+    {
+        // The plan writes the hundredth of a second, cut: a statistic updated at 10.177 reads 10.17.
+        var plan = Showplan("""
+            <StmtSimple StatementText="SELECT 1" StatementType="SELECT">
+              <QueryPlan>
+                <OptimizerStatsUsage>
+                  <StatisticsInfo Schema="[dbo]" Table="[T]" Statistics="[Before]" LastUpdate="2026-11-30T21:48:10.16" />
+                  <StatisticsInfo Schema="[dbo]" Table="[T]" Statistics="[During]" LastUpdate="2026-11-30T21:48:10.17" />
+                  <StatisticsInfo Schema="[dbo]" Table="[T]" Statistics="[After]" LastUpdate="2026-11-30T21:48:11.00" />
+                </OptimizerStatsUsage>
+              </QueryPlan>
+            </StmtSimple>
+            """);
+
+        var changed = ShowplanSummary.StatisticsUpdatedSince([plan], new DateTime(2026, 11, 30, 21, 48, 10, 175));
+
+        Assert.That(changed, Is.EqualTo(new[] { "[dbo].[T].[After]", "[dbo].[T].[During]" }));
+    }
+
+    [Test]
+    public void CursorOperation_IsCostedFromItsPlan_AsItsStatementCarriesNoCost()
+    {
+        // ItemScan costs 0.125; with the 0.375 of the SELECT, the cursor's population is a quarter of the whole.
+        var statements = Summary($"""
+            <StmtCursor StatementText="DECLARE c CURSOR FOR SELECT Id FROM dbo.Item" StatementType="DECLARE CURSOR">
+              <CursorPlan CursorName="c" CursorActualType="Dynamic">
+                <Operation OperationType="PopulateQuery"><QueryPlan>{ItemScan}</QueryPlan></Operation>
+              </CursorPlan>
+            </StmtCursor>
+            {Scan("SELECT 1", 0.375)}
+            """).GetProperty("statements").EnumerateArray().ToList();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(statements[0].GetProperty("estimated_cost").GetDouble(), Is.EqualTo(0.125));
+            Assert.That(statements[0].GetProperty("cost_percent").GetDouble(), Is.EqualTo(25.0));
+            Assert.That(statements[1].GetProperty("cost_percent").GetDouble(), Is.EqualTo(75.0));
+        });
+    }
+
+    [TestCase("CREATE PROCEDURE dbo.P @a INT, @b AS DATE = '2026-01-01' WITH EXECUTE AS OWNER AS SELECT 1", "SELECT 1",
+        TestName = "FirstStatement_OfAProcedure_LeavesOutItsHeader")]
+    [TestCase("CREATE OR ALTER PROC dbo.P (@a INT) AS&#xa;IF EXISTS (SELECT 1)", "IF EXISTS (SELECT 1)",
+        TestName = "FirstStatement_OfAProcedureCreatedOrAltered_LeavesOutItsHeader")]
+    [TestCase("CREATE FUNCTION dbo.F (@a AS INT) RETURNS INT WITH EXECUTE AS CALLER AS BEGIN RETURN @a", "BEGIN RETURN @a",
+        TestName = "FirstStatement_OfAFunction_LeavesOutItsHeader")]
+    [TestCase("CREATE TABLE #t (a INT)", "CREATE TABLE #t (a INT)",
+        TestName = "Statement_ThatCreatesATable_IsKeptWhole")]
+    public void FirstStatementOfAModule_LeavesOutTheModulesHeader(string text, string expected) =>
+        Assert.That(Summary(Scan(text, 1)).GetProperty("statements")[0].GetProperty("statement_text").GetString(),
+            Is.EqualTo(expected));
+
+    [Test]
+    public void DispatcherOfACalledProcedure_StaysWithItsOwnStatement()
+    {
+        const string dispatcher = """
+            <Dispatcher><ParameterSensitivePredicate LowBoundary="100" HighBoundary="1000">
+              <Predicate><ScalarOperator ScalarString="[v]=[@v]" /></Predicate>
+            </ParameterSensitivePredicate></Dispatcher>
+            """;
+        var statements = Summary($"""
+            <StmtSimple StatementText="EXEC dbo.Inner @v" StatementType="EXECUTE PROC">
+              <StoredProc ProcName="dbo.Inner"><Statements>
+                <StmtSimple StatementText="SELECT Id FROM dbo.Item WHERE v = @v" StatementType="SELECT" StatementSubTreeCost="0.125">
+                  {dispatcher}<QueryPlan>{ItemScan}</QueryPlan>
+                </StmtSimple>
+              </Statements></StoredProc>
+            </StmtSimple>
+            """).GetProperty("statements").EnumerateArray().ToList();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(statements[0].TryGetProperty("parameter_sensitive_predicates", out _), Is.False, "the EXEC");
+            Assert.That(statements[1].TryGetProperty("parameter_sensitive_predicates", out _), Is.True, "the statement it calls");
+        });
+    }
+
+    [TestCase("true", true)]
+    [TestCase("false", false)]
+    public void FromPlanCache_ReadsWhatTheStatementsSay(string retrieved, bool expected) =>
+        Assert.That(ShowplanSummary.FromPlanCache([Showplan(
+                $"""<StmtSimple StatementText="SELECT 1" StatementType="SELECT" RetrievedFromCache="{retrieved}" />""")]),
+            Is.EqualTo(expected));
+
+    [TestCase("<ShowPlanXML xmlns=\"http://schemas.microsoft.com/sqlserver/2004/07/showplan\" />", true)]
+    [TestCase("<ShowPlanXML />", false)]
+    [TestCase("1", false)]
+    public void IsShowplan_TellsAPlanFromAnythingElse(string xml, bool expected) =>
+        Assert.That(ShowplanSummary.IsShowplan(xml), Is.EqualTo(expected));
+
+    #endregion
 }

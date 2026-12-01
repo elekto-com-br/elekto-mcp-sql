@@ -89,7 +89,8 @@ public sealed partial class SchemaReader
 
     /// <summary>
     /// The views the Query Store tools read. Every database grants SELECT on them to public; a DENY or a REVOKE
-    /// takes that away even from a login with the database permission.
+    /// takes that away even from a login with the database permission. sys.query_store_query_variant exists only
+    /// from SQL Server 2022.
     /// </summary>
     private static readonly string[] QueryStoreViews =
     [
@@ -214,14 +215,24 @@ public sealed partial class SchemaReader
             null);
     }
 
-    /// <summary>The Query Store views the login may not SELECT. A view this version lacks answers NULL, not 0, and is not listed.</summary>
-    internal List<string> DeniedQueryStoreViews(SqlConnection conn)
+    /// <summary>The Query Store views the login may not SELECT.</summary>
+    internal List<string> DeniedQueryStoreViews(SqlConnection conn) => DeniedViews(conn, QueryStoreViews);
+
+    /// <summary>
+    /// The views of the sys schema, among <paramref name="views"/>, that exist on this server and that the login
+    /// may not SELECT. HAS_PERMS_BY_NAME answers 0, not NULL, for a view that does not exist, as
+    /// sys.query_store_query_variant before SQL Server 2022, which would read as a DENY; so a view counts only
+    /// where OBJECT_ID finds it, which a DENY does not stop it from doing (both measured on SQL Server 2019 and
+    /// 2025). The names are written into the query, so they come from this class, never from a tool's parameters.
+    /// </summary>
+    internal List<string> DeniedViews(SqlConnection conn, IEnumerable<string> views)
     {
-        var views = string.Join(", ", QueryStoreViews.Select(v => $"('{v}')"));
+        var list = string.Join(", ", views.Select(v => $"('{v}')"));
         return ReadStrings(conn, $"""
             SELECT v.name
-            FROM (VALUES {views}) v(name)
-            WHERE HAS_PERMS_BY_NAME('sys.' + v.name, 'OBJECT', 'SELECT') = 0
+            FROM (VALUES {list}) v(name)
+            WHERE OBJECT_ID('sys.' + v.name) IS NOT NULL
+              AND HAS_PERMS_BY_NAME('sys.' + v.name, 'OBJECT', 'SELECT') = 0
             ORDER BY v.name;
             """);
     }

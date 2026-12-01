@@ -1,8 +1,10 @@
 # Security Policy
 
-Elekto.Mcp.Sql promises read-only access to SQL Server. Its tools only read, with SELECT, and
-`query_table` refuses a `where` or `order_by` that would add a statement of its own or reach a file,
-a URL or another server. A way around that promise is a vulnerability, and we want to hear about it.
+Elekto.Mcp.Sql promises read-only access to SQL Server. Its tools only read, with SELECT, or, in
+`get_estimated_plan`, only compile, under `SET SHOWPLAN_XML ON`, a procedure or a SELECT that never
+runs. `query_table` refuses a `where` or `order_by`, and `get_estimated_plan` a `query` or
+`parameters`, that would add a statement of its own or reach a file, a URL or another server. A way
+around that promise is a vulnerability, and we want to hear about it.
 
 ## Reporting a vulnerability
 
@@ -34,8 +36,11 @@ These are vulnerabilities in this server:
 
 - a tool call that sends SQL Server a statement other than the SELECT its tool builds, such as one
   that changes data or schema, whatever the login is allowed to do;
-- a `where` or `order_by` that gets something `query_table` refuses past its checks, such as
-  `OPENROWSET`, a name in four parts or one of the functions that open a path;
+- a `get_estimated_plan` call that runs, rather than compiles, the procedure or the SELECT it was
+  given;
+- a `where`, `order_by`, `query` or `parameters` that gets something its tool refuses past its
+  checks, such as `OPENROWSET`, a name in four parts, one of the functions that open a path or, in
+  `parameters`, anything but a literal value;
 - a result with more rows than `max_query_rows` allows;
 - a password or connection string from the configuration in anything a tool returns.
 

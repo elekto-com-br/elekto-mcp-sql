@@ -223,6 +223,7 @@ public sealed partial class SchemaReader
             "SELECT permission_name FROM fn_my_permissions(NULL, 'SERVER') ORDER BY permission_name;");
 
         var deniedQueryStoreViews = probe.ReadDatabaseState ? DeniedQueryStoreViews(conn) : [];
+        var showplan = ReadShowplanAccess(conn);
         var needs = new GrantNeeds(
             ViewDefinition: !probe.ViewDefinition,
             SelectOnDatabase: !probe.SelectOnDatabase,
@@ -230,7 +231,9 @@ public sealed partial class SchemaReader
             ServerState: !probe.ReadServerState,
             // Holding the server permission, the login can lack the database one only through a DENY, which no
             // GRANT lifts; the query_store area says so instead.
-            DatabaseState: !probe.ReadDatabaseState && !probe.ReadServerState);
+            DatabaseState: !probe.ReadDatabaseState && !probe.ReadServerState,
+            // Likewise a DENY of SHOWPLAN, which the estimated_plan area names.
+            ShowPlan: !showplan.Granted && !showplan.Denied);
 
         var result = new Dictionary<string, object?>
         {
@@ -263,7 +266,7 @@ public sealed partial class SchemaReader
         if (!probe.ViewDefinition)
             result["schema_view_definition"] = ReadSchemaViewDefinition(conn);
 
-        result["tools"] = DescribeTools(probe, user, login, deniedQueryStoreViews);
+        result["tools"] = DescribeTools(probe, user, login, deniedQueryStoreViews, showplan);
         result["grant_script"] = BuildGrantScript(database, user, login, probe.ProductMajorVersion, needs);
         if (windowsGroups.Count > 0)
             result["grant_note"] =
@@ -293,7 +296,8 @@ public sealed partial class SchemaReader
         return new { granted, missing };
     }
 
-    private static List<object> DescribeTools(AccessProbe probe, string user, string login, List<string> deniedQueryStoreViews)
+    private static List<object> DescribeTools(
+        AccessProbe probe, string user, string login, List<string> deniedQueryStoreViews, ShowplanAccess showplan)
     {
         var u = QuoteName(user);
         var tools = new List<object>
@@ -358,10 +362,47 @@ public sealed partial class SchemaReader
                 grant = probe.ReadServerState ? null
                     : $"USE master; GRANT {ServerStatePermission(probe.ProductMajorVersion)} TO {QuoteName(login)};"
             },
-            DescribeQueryStore(probe, u, deniedQueryStoreViews)
+            DescribeQueryStore(probe, u, deniedQueryStoreViews),
+            DescribeEstimatedPlan(showplan, u)
         };
         return tools;
     }
+
+    /// <summary>
+    /// The estimated_plan area. SHOWPLAN on the database decides it; a DENY of it is named, since no GRANT lifts one.
+    /// What each mode needs besides is per object, so the note says it rather than the status.
+    /// </summary>
+    private static object DescribeEstimatedPlan(ShowplanAccess showplan, string u)
+    {
+        const string Note =
+            "Compiling a procedure also needs EXECUTE on it, which lets the login run that procedure too, outside "
+            + "this server, with every change it makes; compiling a query needs SELECT on what it reads.";
+
+        var (status, effect, missing, grant) =
+            showplan.Granted
+                ? ("complete", (string?)null, (string?)null, (string?)null)
+            : showplan.DeniedTo.Count > 0
+                ? ("unavailable",
+                   $"get_estimated_plan fails: SHOWPLAN is denied in this database to "
+                   + $"{string.Join(", ", showplan.DeniedTo.Select(QuoteName))}, and no GRANT lifts a DENY: the database "
+                   + "owner has to revoke it.",
+                   "SHOWPLAN on the database (denied)",
+                   null)
+            : showplan.AlterTrace
+                ? ("unavailable",
+                   "get_estimated_plan fails: the login holds ALTER TRACE on the server, which implies SHOWPLAN, so a "
+                   + "DENY in this database takes it away, and no GRANT lifts a DENY: the database owner has to revoke it.",
+                   "SHOWPLAN on the database (denied)",
+                   null)
+                : ("unavailable",
+                   "get_estimated_plan fails: SQL Server will not compile plans for this login.",
+                   "SHOWPLAN on the database (ALTER TRACE on the server implies it)",
+                   $"GRANT SHOWPLAN TO {u};");
+
+        return new { area = "estimated_plan", tools = EstimatedPlanTools, status, effect, missing, grant, note = Note };
+    }
+
+    private static readonly string[] EstimatedPlanTools = ["get_estimated_plan"];
 
     /// <summary>
     /// The query_store area. The tools fail without the database permission, or when SELECT on one of the views was
@@ -410,9 +451,10 @@ public sealed partial class SchemaReader
 
     /// <summary>Which permissions <see cref="BuildGrantScript"/> should grant.</summary>
     internal sealed record GrantNeeds(
-        bool ViewDefinition, bool SelectOnDatabase, bool SqlDependencies, bool ServerState, bool DatabaseState = false)
+        bool ViewDefinition, bool SelectOnDatabase, bool SqlDependencies, bool ServerState, bool DatabaseState = false,
+        bool ShowPlan = false)
     {
-        public bool Any => ViewDefinition || SelectOnDatabase || SqlDependencies || ServerState || DatabaseState;
+        public bool Any => ViewDefinition || SelectOnDatabase || SqlDependencies || ServerState || DatabaseState || ShowPlan;
 
         /// <summary>The server permission, granted too, already implies the database one in every database.</summary>
         public bool DatabaseStateOnItsOwn => DatabaseState && !ServerState;
@@ -432,7 +474,8 @@ public sealed partial class SchemaReader
         if (!needs.Any) return null;
 
         var lines = new List<string>();
-        if (needs.ViewDefinition || needs.SelectOnDatabase || needs.SqlDependencies || needs.DatabaseStateOnItsOwn)
+        if (needs.ViewDefinition || needs.SelectOnDatabase || needs.SqlDependencies || needs.DatabaseStateOnItsOwn
+            || needs.ShowPlan)
         {
             lines.Add($"USE {QuoteName(database)};");
             if (needs.SelectOnDatabase) lines.Add($"ALTER ROLE db_datareader ADD MEMBER {QuoteName(user)};");
@@ -442,6 +485,8 @@ public sealed partial class SchemaReader
                 lines.Add($"GRANT SELECT ON sys.sql_expression_dependencies TO {QuoteName(user)};");
             if (needs.DatabaseStateOnItsOwn)
                 lines.Add($"GRANT {DatabaseStatePermission(productMajorVersion)} TO {QuoteName(user)};");
+            // EXECUTE, which compiling a procedure needs too, stays out: it is per procedure, and lets the login run it.
+            if (needs.ShowPlan) lines.Add($"GRANT SHOWPLAN TO {QuoteName(user)};");
         }
 
         if (needs.ServerState)
@@ -547,7 +592,8 @@ public sealed partial class SchemaReader
             schema_and_object_grants = grants,
             note = readOnly
                 ? "No role, database permission or schema/object GRANT lets this login change data or schema. "
-                  + "EXECUTE grants, if listed, are not counted: this server never executes procedures."
+                  + "EXECUTE grants, if listed, are not counted: this server never executes procedures (get_estimated_plan "
+                  + "only compiles them), though the login itself can run them elsewhere, with whatever they change."
                 : "This login can change data or schema. The server itself only reads, but the README recommends "
                   + "a read-only account so that nothing else holding these credentials can write either."
         };

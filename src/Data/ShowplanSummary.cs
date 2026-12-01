@@ -6,6 +6,7 @@ using System.Globalization;
 using System.Text;
 using System.Xml;
 using System.Xml.Linq;
+using ScriptDom = Microsoft.SqlServer.TransactSql.ScriptDom;
 
 namespace Elekto.Mcp.Sql.Data;
 
@@ -31,14 +32,42 @@ namespace Elekto.Mcp.Sql.Data;
 /// A Query Store plan is the estimated plan, so nothing measured at run time is in it. The statements read
 /// are the simple ones, the conditions of IF and WHILE, and each operation of a cursor.
 /// </para>
+/// <para>
+/// A plan with more statements than <see cref="MaxStatements"/>, such as the estimated plan of a long
+/// procedure, keeps the costliest of them, in the order they run, and lists every statement in a compact
+/// index: its number, type, cost and the start of its text. The number picks one statement on its own.
+/// </para>
 /// </remarks>
 internal static class ShowplanSummary
 {
     private static readonly XNamespace Ns = "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
 
-    private const int MaxStatements = 20;
+    /// <summary>The most statements summarized in full, when no one statement is asked for.</summary>
+    public const int MaxStatements = 20;
+
     private const int TextLength = 500;
+    private const int IndexTextLength = 100;
     private const int PredicateLength = 200;
+
+    private static readonly string[] StatementIndexColumns =
+        ["statement_number", "statement_type", "estimated_cost", "cost_percent", "statement_text"];
+
+    private static readonly System.Text.RegularExpressions.Regex Whitespace = new(
+        @"\s+", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>A statement as the plan holds it: the statement, its plan, and the cursor operation it is, if any.</summary>
+    private sealed record PlannedStatement(XElement Statement, XElement? Plan, XElement? CursorOperation)
+    {
+        public double Cost { get; } = EstimatedCost(Statement, Plan, 6) ?? 0;
+    }
+
+    /// <summary>
+    /// A statement's estimated cost: the one it carries or, for a cursor operation, whose statement carries none, the
+    /// cost of its plan's root operator.
+    /// </summary>
+    private static double? EstimatedCost(XElement statement, XElement? plan, int digits) =>
+        Number(statement, "StatementSubTreeCost", digits)
+        ?? (plan?.Element(Ns + "RelOp") is { } root ? Number(root, "EstimatedTotalSubtreeCost", digits) : null);
 
     /// <summary>Children of a RelOp that describe it rather than being the operator's own element.</summary>
     private static readonly HashSet<string> NonDetailElements =
@@ -57,37 +86,124 @@ internal static class ShowplanSummary
         @"\[[^\]]+\]\.\[[^\]]+\]\.(\[[^\]]+\]\.\[[^\]]+\])",
         System.Text.RegularExpressions.RegexOptions.Compiled);
 
-    public static Dictionary<string, object?> Summarize(string planXml, int maxOperators)
+    public static Dictionary<string, object?> Summarize(string planXml, int maxOperators) =>
+        Summarize([planXml], maxOperators, statement: 0);
+
+    /// <summary>
+    /// The summary of every statement in <paramref name="planXmls"/>, numbered across them in order, or of
+    /// the one numbered <paramref name="statement"/>.
+    /// </summary>
+    /// <param name="statement">
+    /// The number of the one statement to summarize, as statement_number gives it; 0 for all of them, or the
+    /// costliest <see cref="MaxStatements"/> when there are more.
+    /// </param>
+    /// <exception cref="ToolInputException"><paramref name="statement"/> is past the last statement.</exception>
+    public static Dictionary<string, object?> Summarize(IReadOnlyList<string> planXmls, int maxOperators, int statement)
     {
-        var statements = new List<(XElement Statement, XElement? Plan, XElement? CursorOperation)>();
-        foreach (var element in Load(planXml).Descendants())
-        {
-            if (element.Name == Ns + "StmtSimple")
-                statements.Add((element, element.Element(Ns + "QueryPlan"), null));
-            else if (element.Name == Ns + "StmtCond")
-                // An IF or a WHILE: its plan is the condition's, and the statements it guards come as statements of their own.
-                statements.Add((element, element.Element(Ns + "Condition")?.Element(Ns + "QueryPlan"), null));
-            else if (element.Name == Ns + "StmtCursor")
-            {
-                // A cursor has a plan per operation: the query that fills it, the one that fetches from it.
-                var operations = element.Element(Ns + "CursorPlan")?.Elements(Ns + "Operation").ToList() ?? [];
-                if (operations.Count == 0) statements.Add((element, null, null));
-                foreach (var operation in operations)
-                    statements.Add((element, operation.Element(Ns + "QueryPlan"), operation));
-            }
-        }
+        var statements = new List<PlannedStatement>();
+        foreach (var xml in planXmls)
+            Collect(Load(xml), statements);
+
+        if (statement > statements.Count)
+            throw new ToolInputException(
+                $"'statement' is {statement}, and the plan holds {statements.Count} statements.",
+                "Pass a statement_number from 'statements' or 'statement_index', or 0 for every statement.",
+                new { statement = 1 });
+
+        var total = statements.Sum(s => s.Cost);
+        double? Share(PlannedStatement s) =>
+            statements.Count > 1 && total > 0 ? Math.Round(100 * s.Cost / total, 1) : null;
+
+        var truncated = statement == 0 && statements.Count > MaxStatements;
+        List<int> chosen = statement > 0
+            ? [statement - 1]
+            : truncated
+                // The costliest, back in the order they run, so that the procedure still reads top down.
+                ? Enumerable.Range(0, statements.Count).OrderByDescending(i => statements[i].Cost).ThenBy(i => i)
+                    .Take(MaxStatements).Order().ToList()
+                : Enumerable.Range(0, statements.Count).ToList();
 
         var result = new Dictionary<string, object?>
         {
             ["statement_count"] = statements.Count,
-            ["statements_truncated"] = statements.Count > MaxStatements,
-            ["statements"] = statements.Take(MaxStatements)
-                .Select(s => Statement(s.Statement, s.Plan, s.CursorOperation, maxOperators)).ToList()
+            ["statements_shown"] = chosen.Count,
+            ["statements_truncated"] = truncated
         };
+        if (statement > 0) result["statement"] = statement;
+        if (truncated)
+        {
+            // Every statement, so that the one wanted can be asked for by number; as rows under one header they
+            // cost a third of what the same entries cost as objects.
+            result["statement_index_columns"] = StatementIndexColumns;
+            result["statement_index"] = statements.Select((s, i) => new object?[]
+            {
+                i + 1,
+                (string?)s.Statement.Attribute("StatementType"),
+                EstimatedCost(s.Statement, s.Plan, 4),
+                Share(s),
+                Truncate(Whitespace.Replace(StatementText(s.Statement) ?? "", " "), IndexTextLength)
+            }).ToList();
+        }
+        result["statements"] = chosen
+            .Select(i => Statement(statements[i], i + 1, Share(statements[i]), maxOperators))
+            .ToList();
         if (statements.Count == 0)
             result["note"] = "The plan holds none of the statements this summary reads: a simple statement, the "
                              + "condition of an IF or WHILE, or a cursor.";
         return result;
+    }
+
+    /// <summary>The statements of one plan document, in the order they run, nested ones after the one that calls them.</summary>
+    private static void Collect(XDocument plan, List<PlannedStatement> statements)
+    {
+        foreach (var element in plan.Descendants())
+        {
+            if (element.Name == Ns + "StmtSimple")
+                statements.Add(new PlannedStatement(element, element.Element(Ns + "QueryPlan"), null));
+            else if (element.Name == Ns + "StmtCond")
+                // An IF or a WHILE: its plan is the condition's, and the statements it guards come as statements of their own.
+                statements.Add(new PlannedStatement(element, element.Element(Ns + "Condition")?.Element(Ns + "QueryPlan"), null));
+            else if (element.Name == Ns + "StmtCursor")
+            {
+                // A cursor has a plan per operation: the query that fills it, the one that fetches from it.
+                var operations = element.Element(Ns + "CursorPlan")?.Elements(Ns + "Operation").ToList() ?? [];
+                if (operations.Count == 0) statements.Add(new PlannedStatement(element, null, null));
+                foreach (var operation in operations)
+                    statements.Add(new PlannedStatement(element, operation.Element(Ns + "QueryPlan"), operation));
+            }
+        }
+    }
+
+    /// <summary>Whether <paramref name="xml"/> is a showplan document, as SQL Server returns one under SET SHOWPLAN_XML ON.</summary>
+    public static bool IsShowplan(string xml)
+    {
+        try
+        {
+            return Load(xml).Root?.Name == Ns + "ShowPlanXML";
+        }
+        catch (XmlException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The statistics the plans used whose last update is at or after <paramref name="since"/>, as
+    /// [schema].[table].[statistic]: those the compilation that made the plans created or updated, when
+    /// <paramref name="since"/> is when it started. The plan writes the time to the hundredth of a second,
+    /// cut rather than rounded, so <paramref name="since"/> is cut the same way.
+    /// </summary>
+    public static List<string> StatisticsUpdatedSince(IReadOnlyList<string> planXmls, DateTime since)
+    {
+        var from = new DateTime(since.Ticks - since.Ticks % (TimeSpan.TicksPerMillisecond * 10), since.Kind);
+        return planXmls.SelectMany(xml => Load(xml).Descendants(Ns + "StatisticsInfo"))
+            .Where(s => DateTime.TryParse((string?)s.Attribute("LastUpdate"), CultureInfo.InvariantCulture,
+                            DateTimeStyles.None, out var updated)
+                        && updated >= from)
+            .Select(s => $"{(string?)s.Attribute("Schema")}.{(string?)s.Attribute("Table")}.{(string?)s.Attribute("Statistics")}")
+            .Distinct()
+            .Order(StringComparer.Ordinal)
+            .ToList();
     }
 
     private static XDocument Load(string xml)
@@ -97,19 +213,81 @@ internal static class ShowplanSummary
         return XDocument.Load(reader);
     }
 
-    private static Dictionary<string, object?> Statement(
-        XElement statement, XElement? plan, XElement? cursorOperation, int maxOperators)
+    /// <summary>
+    /// The statement's text without what SQL Server keeps around it: the ';' that ended the statement before it
+    /// starts the text of every statement of a procedure but the first, the CREATE PROCEDURE ... AS that starts the
+    /// text of the first, and the spaces and line breaks.
+    /// </summary>
+    private static string? StatementText(XElement statement) =>
+        (string?)statement.Attribute("StatementText") is { } text ? WithoutModuleHeader(text.Trim().TrimStart(';').Trim()) : null;
+
+    /// <summary>
+    /// The text without the header SQL Server writes before the first statement of a procedure, function or trigger
+    /// (CREATE PROCEDURE p @a int AS SELECT ... reads as SELECT ...), or the text itself when it has none. The body
+    /// starts after the first AS outside parentheses that neither gives a parameter its type (@a AS int) nor belongs
+    /// to an EXECUTE AS clause.
+    /// </summary>
+    private static string WithoutModuleHeader(string text)
     {
-        var text = (string?)statement.Attribute("StatementText");
+        if (!text.StartsWith("CREATE", StringComparison.OrdinalIgnoreCase)
+            && !text.StartsWith("ALTER", StringComparison.OrdinalIgnoreCase)) return text;
+
+        var tokens = new ScriptDom.TSql170Parser(initialQuotedIdentifiers: true)
+            .GetTokenStream(new StringReader(text), out _)
+            .Where(t => t.TokenType is not (ScriptDom.TSqlTokenType.WhiteSpace or ScriptDom.TSqlTokenType.SingleLineComment
+                or ScriptDom.TSqlTokenType.MultilineComment))
+            .ToList();
+        var kind = tokens.Skip(1).SkipWhile(t => t.TokenType is ScriptDom.TSqlTokenType.Or or ScriptDom.TSqlTokenType.Alter)
+            .FirstOrDefault();
+        if (kind?.TokenType is not (ScriptDom.TSqlTokenType.Proc or ScriptDom.TSqlTokenType.Procedure
+                or ScriptDom.TSqlTokenType.Function or ScriptDom.TSqlTokenType.Trigger)) return text;
+
+        var depth = 0;
+        for (var i = 1; i < tokens.Count - 1; i++)
+        {
+            switch (tokens[i].TokenType)
+            {
+                case ScriptDom.TSqlTokenType.LeftParenthesis:
+                    depth++;
+                    break;
+                case ScriptDom.TSqlTokenType.RightParenthesis:
+                    depth--;
+                    break;
+                case ScriptDom.TSqlTokenType.As when depth == 0 && tokens[i - 1].TokenType is not
+                    (ScriptDom.TSqlTokenType.Variable or ScriptDom.TSqlTokenType.Execute or ScriptDom.TSqlTokenType.Exec):
+                    return text[tokens[i + 1].Offset..].Trim();
+            }
+        }
+
+        return text;
+    }
+
+    /// <summary>
+    /// Whether SQL Server answered from its plan cache rather than compiling: a statement of the plans says
+    /// RetrievedFromCache, as when a procedure that already ran is asked for under SET SHOWPLAN_XML ON.
+    /// </summary>
+    public static bool FromPlanCache(IReadOnlyList<string> planXmls) =>
+        planXmls.Any(xml => Load(xml).Descendants()
+            .Any(e => (e.Name == Ns + "StmtSimple" || e.Name == Ns + "StmtCond" || e.Name == Ns + "StmtCursor")
+                      && (string?)e.Attribute("RetrievedFromCache") is "true" or "1"));
+
+    private static Dictionary<string, object?> Statement(
+        PlannedStatement planned, int number, double? costPercent, int maxOperators)
+    {
+        var (statement, plan, cursorOperation) = planned;
+        var text = StatementText(statement);
         var result = new Dictionary<string, object?>
         {
-            ["statement_text"] = Truncate(text?.Trim(), TextLength),
+            ["statement_number"] = number,
+            ["statement_text"] = Truncate(text, TextLength),
             ["statement_text_length"] = text?.Length,
             ["statement_type"] = (string?)statement.Attribute("StatementType"),
+            ["called_procedure"] = (string?)statement.Ancestors(Ns + "StoredProc").FirstOrDefault()?.Attribute("ProcName"),
             ["cursor_operation"] = (string?)cursorOperation?.Attribute("OperationType"),
             ["cursor_type"] = (string?)cursorOperation?.Parent?.Attribute("CursorActualType"),
             ["estimated_rows"] = Number(statement, "StatementEstRows"),
-            ["estimated_cost"] = Number(statement, "StatementSubTreeCost", 4),
+            ["estimated_cost"] = EstimatedCost(statement, plan, 4),
+            ["cost_percent"] = costPercent,
             ["optimization_level"] = (string?)statement.Attribute("StatementOptmLevel"),
             ["early_abort_reason"] = (string?)statement.Attribute("StatementOptmEarlyAbortReason"),
             ["cardinality_estimation_model"] = Integer(statement, "CardinalityEstimationModelVersion"),
@@ -117,11 +295,24 @@ internal static class ShowplanSummary
             ["query_plan_hash"] = (string?)statement.Attribute("QueryPlanHash")
         };
 
-        var dispatcher = statement.Name == Ns + "StmtSimple" ? statement.Descendants(Ns + "Dispatcher").FirstOrDefault() : null;
+        // The statement's own dispatcher, not one of a procedure it calls, whose statements nest inside an EXEC.
+        var procedure = statement.Ancestors(Ns + "StoredProc").FirstOrDefault();
+        var dispatcher = statement.Name == Ns + "StmtSimple"
+            ? statement.Descendants(Ns + "Dispatcher").FirstOrDefault(d => d.Ancestors(Ns + "StoredProc").FirstOrDefault() == procedure)
+            : null;
         if (dispatcher is not null) result["parameter_sensitive_predicates"] = Dispatcher(dispatcher);
 
         result["has_plan"] = plan is not null;
         if (plan is null) return Compact(result);
+
+        // A temporary table is [tempdb].[dbo].[#name] and a table variable [@name]; what they held when the plan
+        // was compiled decided its estimates. A global temporary table (##name) is left out: other sessions fill it,
+        // so it can hold rows whatever compiled the plan.
+        result["temporary_tables"] = plan.Descendants(Ns + "Object")
+            .Select(o => ((string?)o.Attribute("Table"))?.Trim('[', ']'))
+            .Where(t => t is ['@', ..] or (['#', ..] and not ['#', '#', ..]))
+            .Distinct()
+            .ToList();
 
         // A compiled plan names its degree of parallelism only sometimes; whether an operator runs in parallel it always says.
         result["parallel_plan"] = plan.Descendants(Ns + "RelOp").Any(r => (string?)r.Attribute("Parallel") is "1" or "true");

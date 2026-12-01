@@ -562,7 +562,7 @@ public sealed partial class SchemaReader
                     + $"is of type {baseType ?? "unknown"}, which this tool does not compare.",
                     "Call without 'value' to read the histogram steps themselves.",
                     null);
-            ConvertValue(conn, value, leadingColumn, comparison);
+            ConvertValue(conn, value, comparison, ConversionUse.Histogram(leadingColumn));
         }
 
         var steps = ReadHistogramSteps(conn, target.ObjectId, statsId, value, comparison);
@@ -718,21 +718,54 @@ public sealed partial class SchemaReader
     };
 
     /// <summary>
-    /// Converts the caller's value to the column's type, and refuses one that does not convert or that the
-    /// conversion changes: text cut to the column's length or stripped of characters its code page lacks,
-    /// a number rounded to the column's scale, a time moved to the minute. Looked up, the changed value would
-    /// answer for another one.
+    /// What a converted value is for, as the refusals name it: a histogram lookup, or a procedure parameter.
     /// </summary>
-    private void ConvertValue(SqlConnection conn, string value, string? column, KeyComparison comparison)
+    /// <param name="Value">How the value is named where it is blank.</param>
+    /// <param name="Subject">Whose type the value is converted to.</param>
+    /// <param name="Consequence">What a changed value would lead to.</param>
+    /// <param name="CannotHold">The sentence that says a text or binary value cannot be held as written.</param>
+    /// <param name="Collation">The collation that decides which characters text keeps.</param>
+    /// <param name="Instead">What passing the converted value instead would do.</param>
+    /// <param name="ShownAs">Where the caller sees values written the way the type reads them, or null where nowhere.</param>
+    private sealed record ConversionUse(
+        string Value, string Subject, string Consequence, string CannotHold, string Collation, string Instead,
+        string? ShownAs)
     {
-        var where = column is null ? "its first column" : $"column {column}";
+        public static ConversionUse Histogram(string? column) => new(
+            "'value'",
+            column is null ? "its first column" : $"column {column}",
+            "the histogram would be searched for another value",
+            "No row can hold it as written",
+            "the column's collation",
+            "look up what it holds instead",
+            "the histogram shows its keys");
+
+        public static ConversionUse Parameter(string name) => new(
+            $"The value of {name}",
+            $"parameter {name}",
+            "the plan would be compiled for another value",
+            "The parameter cannot hold it as written",
+            "the database's collation",
+            "compile for what it holds instead",
+            null);
+    }
+
+    /// <summary>
+    /// Converts the caller's value to the column's or the parameter's type, returns it as SQL Server read it,
+    /// and refuses one that does not convert or that the conversion changes: text cut to the type's length or
+    /// stripped of characters its code page lacks, a number rounded to the type's scale, a time moved to the
+    /// minute. Looked up, or compiled for, the changed value would answer for another one.
+    /// </summary>
+    private object? ConvertValue(SqlConnection conn, string value, KeyComparison comparison, ConversionUse use)
+    {
+        var where = use.Subject;
 
         // Only text holds a blank, as the empty string that spaces compare equal to. SQL Server reads a
         // blank as 0 for numbers and bit, and as 1900-01-01 for dates and times, rather than refuse it.
         if (string.IsNullOrWhiteSpace(value) && comparison.Family != KeyFamily.Text)
             throw new ToolInputException(
-                $"'value' is blank, and {comparison.Declaration}, the type of {where}, has no blank value.",
-                ConversionHint(comparison),
+                $"{use.Value} is blank, and {comparison.Declaration}, the type of {where}, has no blank value.",
+                ConversionHint(comparison, use),
                 null);
 
         // DATEFORMAT ymd keeps an ISO date such as 2026-11-27 from being read as year-day-month under
@@ -757,16 +790,16 @@ public sealed partial class SchemaReader
         if (typed is null)
             throw new ToolInputException(
                 $"'{value}' cannot be converted to {comparison.Declaration}, the type of {where}.",
-                ConversionHint(comparison),
+                ConversionHint(comparison, use),
                 null);
 
-        if (unchanged && KeepsValue(comparison, value)) return;
+        if (unchanged && KeepsValue(comparison, value)) return typed;
 
         var converted = FormatHistogramKey(typed, comparison.BaseType) ?? "";
         throw new ToolInputException(
             $"'{value}' changes when converted to {comparison.Declaration}, the type of {where}: SQL Server reads "
-            + $"it as '{Shorten(converted)}', so the histogram would be searched for another value.",
-            ChangeHint(comparison, converted),
+            + $"it as '{Shorten(converted)}', so {use.Consequence}.",
+            ChangeHint(comparison, converted, use),
             null);
     }
 
@@ -791,10 +824,11 @@ public sealed partial class SchemaReader
         };
     }
 
-    private static string ConversionHint(KeyComparison comparison) => comparison.Family switch
+    private static string ConversionHint(KeyComparison comparison, ConversionUse use) => comparison.Family switch
     {
         KeyFamily.Binary =>
-            "Write binary values in hexadecimal with the 0x prefix, the way the histogram shows its keys, such as '0xAB01'.",
+            "Write binary values in hexadecimal with the 0x prefix"
+            + (use.ShownAs is null ? "" : $", the way {use.ShownAs}") + ", such as '0xAB01'.",
         KeyFamily.Temporal =>
             "Write dates and times in ISO 8601, such as '2026-11-27' or '2026-11-27T14:30:00'.",
         KeyFamily.ExactNumber or KeyFamily.ApproximateNumber =>
@@ -803,15 +837,15 @@ public sealed partial class SchemaReader
         KeyFamily.Guid =>
             "Write a uniqueidentifier as 32 hexadecimal digits in groups of 8-4-4-4-12, such as "
             + "'6F9619FF-8B86-D011-B42D-00C04FC964FF'.",
-        _ => "Write the value the way the histogram shows its keys."
+        _ => use.ShownAs is null ? $"Write a value {comparison.Declaration} can hold." : $"Write the value the way {use.ShownAs}."
     };
 
-    private static string ChangeHint(KeyComparison comparison, string converted) => comparison.Family switch
+    private static string ChangeHint(KeyComparison comparison, string converted, ConversionUse use) => comparison.Family switch
     {
         KeyFamily.Text =>
-            $"No row can hold it as written: it is longer than {comparison.Declaration} allows, or has characters "
-            + "the column's collation cannot store.",
-        KeyFamily.Binary => $"No row can hold it as written: it is longer than {comparison.Declaration} allows.",
+            $"{use.CannotHold}: it is longer than {comparison.Declaration} allows, or has characters "
+            + $"{use.Collation} cannot store.",
+        KeyFamily.Binary => $"{use.CannotHold}: it is longer than {comparison.Declaration} allows.",
         KeyFamily.ExactNumber =>
             "Write numbers with digits and a dot for decimals, without thousands separators or a currency sign, and "
             + (comparison.Scale == 0 ? "with no decimal places" : $"with at most {comparison.Scale} decimal places")
@@ -819,7 +853,7 @@ public sealed partial class SchemaReader
         KeyFamily.Bit => "Write a bit as 0 or 1: SQL Server reads every other number as 1.",
         KeyFamily.Guid =>
             "Write the 36 characters of the uniqueidentifier and nothing after them, which SQL Server ignores.",
-        _ => $"{comparison.Declaration} cannot hold the value as written; to look up what it holds instead, pass "
+        _ => $"{comparison.Declaration} cannot hold the value as written; to {use.Instead}, pass "
              + $"'{Shorten(converted)}'."
     };
 

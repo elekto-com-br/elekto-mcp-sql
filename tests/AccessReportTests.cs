@@ -109,6 +109,31 @@ public class AccessReportTests
     }
 
     [Test]
+    public void GrantScript_ShowplanAlone_GrantsItInTheDatabase()
+    {
+        var script = SchemaReader.BuildGrantScript("Risk", "reader", "reader_login", 15,
+            new SchemaReader.GrantNeeds(false, false, false, ServerState: false, ShowPlan: true));
+
+        Assert.That(script, Is.EqualTo("USE [Risk];\nGRANT SHOWPLAN TO [reader];"));
+    }
+
+    [Test]
+    public void GrantScript_ShowplanWithTheRest_StaysInTheDatabaseSection()
+    {
+        var script = SchemaReader.BuildGrantScript("Risk", "reader", "reader_login", 15,
+            new SchemaReader.GrantNeeds(true, true, true, ServerState: true, DatabaseState: true, ShowPlan: true));
+
+        Assert.That(script, Is.EqualTo("""
+            USE [Risk];
+            ALTER ROLE db_datareader ADD MEMBER [reader];
+            GRANT VIEW DEFINITION TO [reader];
+            GRANT SHOWPLAN TO [reader];
+            USE master;
+            GRANT VIEW SERVER STATE TO [reader_login];
+            """.ReplaceLineEndings("\n")));
+    }
+
+    [Test]
     public void GrantScript_NothingMissing_IsNull() =>
         Assert.That(SchemaReader.BuildGrantScript("Risk", "reader", "reader_login", 15,
             new SchemaReader.GrantNeeds(false, false, false, false)), Is.Null);
