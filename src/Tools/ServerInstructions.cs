@@ -18,8 +18,9 @@ internal static class ServerInstructions
         "tools for their structure and code; get_table_usage and get_dependency_graph for impact " +
         "analysis; query_table and get_data_profile to read data. When a query is slow or its plan changed, " +
         "list_query_store_regressions, find_query_store_queries, get_query_store_history and " +
-        "get_query_plan_summary read the Query Store's history of queries and plans, and get_table_statistics " +
-        "and get_optimizer_settings show what the optimizer was told. SQL Server leaves out, without any " +
+        "get_query_plan_summary read the Query Store's history of queries and plans, get_table_statistics " +
+        "and get_optimizer_settings show what the optimizer was told, and get_estimated_plan compiles a " +
+        "procedure for given values, or a SELECT, to show the plan it would get now. SQL Server leaves out, without any " +
         "error, objects the login has no permission on, so when a result looks short call " +
         "check_permissions. A failure comes back as content with ok: false, an error, a hint and " +
         "usually an example; correct the call from them rather than retrying it unchanged, unless the " +

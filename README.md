@@ -80,6 +80,7 @@ with no warranties of any kind.
 | `find_query_store_queries` | Query Store queries by part of their text or by the procedure, function or trigger that runs them, with their totals in a window |
 | `get_query_store_history`  | One query's Query Store history: SET options, up to 20 plans with their compile times, per plan and per day, hour or interval its executions, durations, CPU, reads and DOP, and each plan's waits by category over the window |
 | `get_query_plan_summary`   | A Query Store plan summarized: compiled parameter values, statistics used, warnings, missing indexes and the costliest operators as a compact tree |
+| `get_estimated_plan`       | The plan SQL Server would compile now for a stored procedure, given values for its parameters, or for one SELECT, summarized as a Query Store plan is; nothing runs, though compiling can create and update statistics (see [Limits and Security](#limits-and-security)) |
 | `compare_schemas`          | Compares table/column structure between two configured databases |
 | `generate_dependency_dot`  | Graphviz DOT dependency graph with node metadata (`node_kind`) |
 | `query_table`              | SELECT from a table or view with filtering, grouping, secure aggregates, sorting, sampling and pagination |
@@ -718,6 +719,7 @@ USE [YourDatabase];
 CREATE USER [mcp_reader] FOR LOGIN [mcp_reader];  -- if the user does not exist yet
 ALTER ROLE db_datareader ADD MEMBER [mcp_reader];  -- tables and views; also covers sys.sql_expression_dependencies
 GRANT VIEW DEFINITION TO [mcp_reader];             -- procedures, functions, view text, complete dependencies
+GRANT SHOWPLAN TO [mcp_reader];                    -- get_estimated_plan
 
 USE master;
 GRANT VIEW SERVER STATE TO [mcp_reader];           -- get_index_health: unused and missing indexes; the Query Store tools
@@ -750,20 +752,28 @@ Without `VIEW DEFINITION` the Query Store tools still work, but SQL Server hides
 procedure, function and trigger the login holds no permission on, so their queries show `object` null
 with their `object_id`.
 
+`get_estimated_plan` needs `SHOWPLAN`, and besides it the permission to run what it compiles: `SELECT`
+on what a query reads, or `EXECUTE` on a procedure. `EXECUTE` lets the login run that procedure too,
+outside this server, with every change the procedure makes, so it is not in the script above and
+`check_permissions` never suggests it. Grant it only on procedures where that is acceptable, or compile
+a procedure's statements one at a time as queries, which needs `SELECT` alone.
+
 | Permission | Without it |
 | ---------- | ---------- |
 | `db_datareader` (SELECT on the database) | Tables and views the login holds no grant on are left out; `query_table` fails on them and `get_table_statistics` cannot read their statistics. If the login is not in `db_datareader`, `sys.sql_expression_dependencies` also needs `GRANT SELECT ON sys.sql_expression_dependencies` |
 | `VIEW DEFINITION` on the database | Procedures and functions are left out, view and module text is hidden, dependencies are incomplete |
 | `VIEW SERVER STATE` (2022+: `VIEW SERVER PERFORMANCE STATE`) | `get_index_health` returns the duplicate indexes only |
 | `VIEW DATABASE STATE` (2022+: `VIEW DATABASE PERFORMANCE STATE`), or `VIEW SERVER STATE` | The Query Store tools fail, saying which `GRANT` adds it |
+| `SHOWPLAN` on the database (`ALTER TRACE` on the server implies it) | `get_estimated_plan` fails, saying which `GRANT` adds it, or that a `DENY` refuses it |
 
 `get_optimizer_settings` reads views open to every login on the versions tested. Microsoft's
 documentation asks for `VIEW SERVER PERFORMANCE STATE` on `sys.configurations` from SQL Server 2022 and
 for `VIEW DATABASE STATE` on the Query Store options, so a section a login cannot read comes back
 `null`, and `visibility.unavailable` carries SQL Server's error.
 
-None of these lets the login change data or schema. Run `check_permissions` against the
-database to see which are missing — it prints the statements for that login and that
+None of these lets the login change data or schema. Compiling, under `SHOWPLAN` as when running any
+query, can create and update statistics, which SQL Server keeps for itself. Run `check_permissions`
+against the database to see which are missing: it prints the statements for that login and that
 server version.
 
 ## Limits and Security
@@ -772,7 +782,24 @@ server version.
   views, plus two read-only DBCC commands: `DBCC SHOW_STATISTICS ... WITH DENSITY_VECTOR`, for the
   density vector in `get_table_statistics`, and `DBCC TRACESTATUS(-1)`, for the global trace flags in
   `get_optimizer_settings` (and in `get_table_statistics` below compatibility level 130). No tool runs
-  DML or executes a procedure.
+  DML or executes a procedure: `get_estimated_plan` compiles a procedure, or one SELECT, under
+  `SET SHOWPLAN_XML ON`, which returns the plan and runs nothing. It turns the setting on and off on
+  its own connection, checks that it took effect before compiling anything and that it is off again
+  before the connection goes back to the pool, and clears the pool when it cannot tell.
+- Compiling is not quite free of effects. Like running the statement would, it creates the statistics
+  a column lacks and updates stale ones before using them, and SQL Server does so even for a login that
+  can only read (with `AUTO_UPDATE_STATISTICS_ASYNC` on, it queues the update instead). That changes
+  what later compilations see, the very thing a plan investigation looks at, so each answer of
+  `get_estimated_plan` says which of these the database allows and lists the statistics whose last
+  update came after the compilation began. The plan itself is neither cached nor recorded by the
+  Query Store.
+- `get_estimated_plan` takes free text in two parameters. `query` is sent as written, so the same
+  parser must read it as a single SELECT, without `INTO`; it is refused for the same reaches as
+  `where` (`OPENROWSET`, `OPENDATASOURCE`, `OPENQUERY`, names in four parts, the functions below,
+  `NEXT VALUE FOR`), for variables, temporary tables and table variables, which do not exist where it
+  is compiled, and beyond 32,768 characters. `parameters` is never sent at all: the parser reads it as
+  the values of an `EXEC`, only literals are accepted, and each is converted to its parameter's
+  declared type, refused if the conversion would change it, and passed as a typed parameter.
 - `query_table` builds SQL internally from validated parameters. Identifiers (table, schema,
   columns) are validated against a regular expression before being composed into SQL.
 - `where` and `order_by` are accepted as free text, for flexibility, but not as just any text.
@@ -802,7 +829,8 @@ server version.
   names under the database's collation, which can ignore spaces at the end of a name, invisible
   characters and emoji, and read full-width letters, and accented ones where the collation ignores
   accents, as plain letters. So, before it runs the command, `query_table` asks SQL Server, through
-  `sys.all_objects`, whether it reads any name in `where` or `order_by` as one of them.
+  `sys.all_objects`, whether it reads any name in `where` or `order_by` as one of them, and
+  `get_estimated_plan` asks the same of every name in `query` before compiling it.
 - The parser checks the shape of the command, not what the login may do: what a query can read,
   and what the functions it calls do, is still up to the login's permissions. Keep the login
   read-only; `check_permissions` reports `write_access`.

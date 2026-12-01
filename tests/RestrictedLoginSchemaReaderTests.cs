@@ -266,14 +266,16 @@ public class RestrictedLoginSchemaReaderTests
     }
 
     [Test]
-    public void Viewer_CheckPermissions_OnlyTheServerPermissionIsMissing()
+    public void Viewer_CheckPermissions_OnlyShowplanAndTheServerPermissionAreMissing()
     {
         var report = Parse(Viewer.CheckPermissions());
 
         Assert.That(Area(report, "module_definitions").GetProperty("status").GetString(), Is.EqualTo("complete"));
         Assert.That(Area(report, "sql_dependencies").GetProperty("status").GetString(), Is.EqualTo("complete"));
         Assert.That(Area(report, "index_usage").GetProperty("status").GetString(), Is.EqualTo("partial"));
-        Assert.That(report.GetProperty("grant_script").GetString(), Does.StartWith("USE master;"));
+        Assert.That(Area(report, "estimated_plan").GetProperty("status").GetString(), Is.EqualTo("unavailable"));
+        Assert.That(report.GetProperty("grant_script").GetString(), Does.StartWith(
+            $"USE [{TestDatabase.DatabaseName}];\nGRANT SHOWPLAN TO [{TestDatabase.ViewerLogin}];\nUSE master;\n"));
         Assert.That(report.TryGetProperty("schema_view_definition", out _), Is.False);
     }
 

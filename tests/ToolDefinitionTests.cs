@@ -21,7 +21,7 @@ public class ToolDefinitionTests
         Tools().Select(m => new TestCaseData(m).SetName($"Tool_{m.Name}"));
 
     [Test]
-    public void ThereAreTwentySevenTools() => Assert.That(Tools().Count(), Is.EqualTo(27));
+    public void ThereAreTwentyEightTools() => Assert.That(Tools().Count(), Is.EqualTo(28));
 
     [TestCaseSource(nameof(ToolCases))]
     public void DeclaresTitleAndReadOnlyAnnotations(MethodInfo method)

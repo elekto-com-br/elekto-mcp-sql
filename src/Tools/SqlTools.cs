@@ -567,6 +567,52 @@ public sealed class SqlTools
         => ToolResponse.Guard(nameof(get_query_plan_summary), () => GetReader(database).GetQueryPlanSummary(
             plan_id, max_operators));
 
+    [McpServerTool(Title = "Estimated plan of a procedure or a query", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description(
+        "Compiles a stored procedure for the parameter values given, or one SELECT, under SET SHOWPLAN_XML ON, and " +
+        "summarizes the plan SQL Server would use now, as get_query_plan_summary does for a Query Store plan: per " +
+        "statement the estimated rows, cost and share of the whole, parallelism, the compiled parameter values, the " +
+        "statistics used, warnings, missing indexes and the costliest operators. Nothing runs, and the plan is neither " +
+        "cached nor recorded by the Query Store; but compiling creates missing statistics and updates stale ones, as " +
+        "running would (with AUTO_UPDATE_STATISTICS_ASYNC the update is queued), and the answer names any it changed. " +
+        "Use it to see the plan a procedure gets for given values, or how a rewrite or a hint changes a statement; for " +
+        "the plans that actually ran use get_query_store_history and get_query_plan_summary. A procedure that fills a " +
+        "temporary table with SELECT ... INTO and then reads it cannot be compiled without running: pass its " +
+        "statements in 'query' instead. Statements reading a temporary table or table variable are estimated as if it " +
+        "were empty, and dynamic SQL is not compiled. Needs SHOWPLAN on the database, plus EXECUTE on the procedure or " +
+        "SELECT on what the query reads.")]
+    public string get_estimated_plan(
+        [Description("Name of the database as registered in the configuration.")]
+        string database,
+        [Description("Stored procedure to compile, bare, with no schema prefix: every statement of it is compiled for " +
+                     "the values in 'parameters'. Leave empty to compile 'query' instead. Example: 'AutoRegisterEquity'")]
+        string procedure = "",
+        [Description("Schema of 'procedure'. Empty searches every schema, and fails naming them when the name exists " +
+                     "in more than one. Example: 'AutoRegister'")]
+        string schema = "",
+        [Description("The procedure's values as they follow its name in an EXEC, by name or in order: " +
+                     "\"@referenceDate = '2026-11-27', @registerType = 'e'\". Literals only (text and dates in quotes, " +
+                     "numbers, 0x binary, NULL, DEFAULT); each is converted to its parameter's declared type and sent " +
+                     "as a typed parameter, never as SQL, and a value the conversion would change is refused. A " +
+                     "parameter left out takes its default (one without a default is an error), an OUTPUT one left " +
+                     "out goes as NULL, and a table-valued one cannot be given and compiles empty.")]
+        string parameters = "",
+        [Description("One SELECT to compile instead of a procedure, with literal values where a procedure would " +
+                     "have parameters (a variable has no value here). CTEs, UNION, subqueries and query hints " +
+                     "(OPTION) are accepted; INTO, any other statement, temporary tables, linked servers and system " +
+                     "functions that open files are refused. At most 32768 characters. " +
+                     "Example: \"SELECT SecurityId, SUM(Price) FROM dbo.Quote WHERE ReferenceDate = '2026-11-27' GROUP BY SecurityId\"")]
+        string query = "",
+        [Description("Number of one statement to return alone, its statement_number. 0 (default) returns every " +
+                     "statement, or the 20 costliest, with statement_index listing them all, when there are more.")]
+        int statement = 0,
+        [Description("How many of the costliest operators to keep per statement (default 40, at most 200). " +
+                     "Every operator above them comes too, so that the tree reads from the root, and " +
+                     "operators_shown can exceed this.")]
+        int max_operators = 40)
+        => ToolResponse.Guard(nameof(get_estimated_plan), () => GetReader(database).GetEstimatedPlan(
+            Optional(procedure), Optional(schema), Optional(parameters), Optional(query), statement, max_operators));
+
     [McpServerTool(Title = "Compare two databases", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
         "Compares the table and column structure of two configured databases, such as development and " +
