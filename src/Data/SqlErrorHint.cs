@@ -31,10 +31,11 @@ internal static class SqlErrorHint
 
     /// <summary>
     /// 229 denied on an object, 230 denied on a column, 262 denied in the database, 297 no permission
-    /// for the action, 300 a server permission such as VIEW SERVER STATE, 916 the login cannot access
+    /// for the action, 300 a server permission such as VIEW SERVER STATE, 371 the same, as SQL Server
+    /// 2025 words it for sys.dm_exec_connections and sys.dm_exec_sql_text, 916 the login cannot access
     /// the database, 15562 a module the server will not trust in this security context.
     /// </summary>
-    private static readonly HashSet<int> PermissionErrors = [229, 230, 262, 297, 300, 916, 15562];
+    private static readonly HashSet<int> PermissionErrors = [229, 230, 262, 297, 300, 371, 916, 15562];
 
     /// <summary>208 invalid object name, 207 invalid column name.</summary>
     private static readonly HashSet<int> NameErrors = [207, 208];

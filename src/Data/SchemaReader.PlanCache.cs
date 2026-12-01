@@ -1,0 +1,637 @@
+// Copyright (c) 2026 Elekto Produtos Financeiros. Licensed under the GNU General Public License v3.0 (GPL-3.0).
+// This software is provided "as is", without warranty of any kind. Use at your own risk.
+// See the LICENSE file for the full license text.
+
+using System.Data;
+using System.Globalization;
+using System.Text.Json;
+using Microsoft.Data.SqlClient;
+
+namespace Elekto.Mcp.Sql.Data;
+
+/// <summary>
+/// SQL Server's plan cache: the statements of a database whose plans SQL Server holds now, what their runs
+/// cost since each plan was cached, and the plan of any of them.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Before SQL Server 2022 the Query Store is off unless someone turned it on, and then the plan cache is the
+/// only record left of what ran and with which plan. It keeps no history: a statement's figures count from
+/// when its plan was cached (creation_time), and a plan evicted under memory pressure, recompiled, or lost to
+/// a restart takes them along.
+/// </para>
+/// <para>
+/// The cache is the server's, not a database's. A statement belongs to the database its batch was compiled
+/// in, which is the 'dbid' attribute of its plan (sys.dm_exec_plan_attributes): for a procedure, function or
+/// trigger the database that holds it; for an ad hoc or prepared batch the database the connection was in,
+/// which sys.dm_exec_sql_text leaves NULL (measured on SQL Server 2019 and 2025). Reading that attribute for
+/// every statement of a cache of 40,000 took 0.15 s on SQL Server 2025, and the whole list under a second
+/// with a text_pattern. No plan is read for the list: each statement comes with its plan_handle and offsets,
+/// which get_query_plan_summary takes. The batches this server sends to read the cache, the sessions and its
+/// permissions run in the same database and are cached under it; they start with <see cref="DiagnosticMarker"/>,
+/// and the list leaves them out.
+/// </para>
+/// <para>
+/// A plan is read by sys.dm_exec_text_query_plan, whose text escapes the 128 levels of nesting the xml type
+/// allows, and which picks one statement out of the plan by its offsets. Measured on SQL Server 2019 and 2025:
+/// a handle no longer in the cache returns no row, offsets that match no statement return the row with a NULL
+/// plan, and a malformed handle fails with error 569.
+/// </para>
+/// <para>
+/// The plan cache needs VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE from SQL Server 2022); without it
+/// the DMVs fail with error 300, or 371 on SQL Server 2025, so the permission is checked first and the failure
+/// names the GRANT, or the DENY that no GRANT lifts.
+/// </para>
+/// </remarks>
+public sealed partial class SchemaReader
+{
+    private const int MaxPlanHandleBytes = 64;
+
+    /// <summary>
+    /// Starts every batch the plan cache and activity tools send, and the permission check every tool sends, so that
+    /// find_cached_queries can leave them out. They run in the database they read, so their plans are cached under it,
+    /// and a list ordered by 'newest' would otherwise start with the tool's own queries.
+    /// </summary>
+    internal const string DiagnosticMarker = "/* elekto-mcp-sql: diagnostics */";
+
+    /// <summary>A command for a batch of this server's own diagnostics, which find_cached_queries leaves out.</summary>
+    private SqlCommand CreateDiagnosticCommand(SqlConnection conn, string sql) => CreateCommand(conn, DiagnosticMarker + "\n" + sql);
+
+    private const string PlanCacheNote =
+        "The plan cache holds the plans SQL Server keeps in memory now, and each statement's figures count from when "
+        + "its plan was cached (creation_time): a plan evicted under memory pressure, recompiled, or lost to a restart "
+        + "takes its figures with it. Where the Query Store is on, find_query_store_queries and get_query_store_history "
+        + "keep the history across those.";
+
+    private const string PlanCacheDatabaseNote =
+        "A statement counts in the database it was compiled in: a procedure's, function's or trigger's in the one that "
+        + "holds it, an ad hoc or prepared statement's in the one its connection was in. A query sent from another "
+        + "database that names this one's tables is listed there, not here.";
+
+    private const string LocalTimesNote =
+        "creation_time and last_execution_time are in the server's local time; server_time gives its offset.";
+
+    private const string NoSpillsNote =
+        "This server's plan cache has no spill counts, which came with SQL Server 2017 CU3, so the spill fields are null.";
+
+    private const string ServerStateSectionNote =
+        "SQL Server refused a section that reads server DMVs, which need VIEW SERVER STATE (or, from SQL Server 2022, VIEW "
+        + "SERVER PERFORMANCE STATE); 'unavailable' names it with SQL Server's error.";
+
+    private const string CachedPlanNote =
+        "A cached plan is the plan SQL Server compiled and reuses, kept as an estimated plan: nothing measured at run "
+        + "time (actual rows, spills, memory grant warnings) is in it, and the compiled parameter values are those of "
+        + "the compilation that cached it. use_count counts the runs that reused it since.";
+
+    private static readonly Dictionary<string, (string Sql, string Description)> CachedQueryOrders =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["duration"] = ("s.total_elapsed_time DESC", "total duration since the plan was cached"),
+            ["cpu"] = ("s.total_worker_time DESC", "total CPU since the plan was cached"),
+            ["logical_reads"] = ("s.total_logical_reads DESC", "total logical reads since the plan was cached"),
+            ["physical_reads"] = ("s.total_physical_reads DESC", "total physical reads since the plan was cached"),
+            ["executions"] = ("s.execution_count DESC", "executions since the plan was cached"),
+            ["avg_duration"] = ("s.total_elapsed_time / NULLIF(s.execution_count, 0) DESC", "average duration of an execution"),
+            ["recompiles"] = ("s.plan_generation_num DESC", "plan_generation_num, how many times the plan was compiled"),
+            ["newest"] = ("s.creation_time DESC", "the plans compiled most recently first")
+        };
+
+    /// <summary>Whether SQL Server lets the login read the server's state, and what refuses it.</summary>
+    /// <param name="Granted">The login holds VIEW SERVER STATE, or from SQL Server 2022 VIEW SERVER PERFORMANCE STATE.</param>
+    /// <param name="DeniedTo">
+    /// The principals in the login's token, itself and its server roles, to which one of the permissions that give
+    /// it is denied: VIEW SERVER PERFORMANCE STATE, VIEW SERVER STATE, which implies it, or CONTROL SERVER.
+    /// </param>
+    /// <param name="Login">The login, which a server permission is granted to.</param>
+    internal sealed record ServerStateAccess(bool Granted, IReadOnlyList<string> DeniedTo, string Login, int MajorVersion)
+    {
+        /// <summary>Refused by a DENY, which no GRANT lifts.</summary>
+        public bool Denied => !Granted && DeniedTo.Count > 0;
+
+        public string Permission => ServerStatePermission(MajorVersion);
+    }
+
+    /// <summary>
+    /// Whether the login may read the server's state, and the DENY that refuses it, if one does. A DENY of VIEW SERVER
+    /// STATE refuses VIEW SERVER PERFORMANCE STATE too, and one of VIEW SERVER PERFORMANCE STATE refuses the DMVs to a
+    /// login that holds VIEW SERVER STATE (both measured on SQL Server 2025). A login sees in sys.server_permissions the
+    /// rows of the principals in its own token, server roles included.
+    /// </summary>
+    internal ServerStateAccess ReadServerStateAccess(SqlConnection conn)
+    {
+        using var cmd = CreateDiagnosticCommand(conn, """
+            SELECT CAST(ISNULL(COALESCE(HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER PERFORMANCE STATE'),
+                                        HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE')), 0) AS bit),
+                   SUSER_SNAME(),
+                   CAST(SERVERPROPERTY('ProductMajorVersion') AS int);
+            SELECT DISTINCT SUSER_NAME(sp.grantee_principal_id)
+            FROM sys.server_permissions sp
+            WHERE sp.class = 100
+              AND sp.state = 'D'
+              AND sp.permission_name IN ('VIEW SERVER PERFORMANCE STATE', 'VIEW SERVER STATE', 'CONTROL SERVER')
+              AND sp.grantee_principal_id IN (SELECT principal_id FROM sys.login_token)
+            ORDER BY 1;
+            """);
+        using var reader = cmd.ExecuteReader();
+        reader.Read();
+        var granted = reader.GetBoolean(0);
+        var login = reader.IsDBNull(1) ? "" : reader.GetString(1);
+        var major = reader.IsDBNull(2) ? 0 : reader.GetInt32(2);
+
+        var deniedTo = new List<string>();
+        if (reader.NextResult())
+            while (reader.Read())
+                if (!reader.IsDBNull(0)) deniedTo.Add(reader.GetString(0));
+
+        return new ServerStateAccess(granted, deniedTo, login, major);
+    }
+
+    /// <summary>
+    /// The failure for a login SQL Server will not show its server state. A DENY, which no GRANT lifts, is told apart
+    /// from a GRANT that is missing.
+    /// </summary>
+    /// <param name="what">What the call needed it for, as the start of a sentence: "Reading the plan cache".</param>
+    /// <param name="without">What SQL Server does without it, when that needs saying, as a clause after a colon.</param>
+    internal static ToolInputException MissingServerState(ServerStateAccess access, string what, string? without = null)
+    {
+        var tail = without is null ? "." : $": {without}.";
+        if (access.DeniedTo.Count > 0)
+            return new ToolInputException(
+                $"{what} needs {access.Permission} on the server, and it is denied to "
+                + $"{string.Join(", ", access.DeniedTo.Select(QuoteName))}{tail}",
+                "No GRANT lifts a DENY: a server administrator has to revoke it. " + CheckPermissionsHint,
+                null);
+
+        var implied = access.MajorVersion >= 16 ? ", and VIEW SERVER STATE implies it" : "";
+        return new ToolInputException(
+            $"{what} needs {access.Permission} on the server, which this login lacks{tail}",
+            $"USE master; GRANT {access.Permission} TO {QuoteName(access.Login)}; gives it{implied}. If a DENY of it applies "
+            + "to the login, a GRANT does not lift it: the DENY has to be revoked. " + CheckPermissionsHint,
+            null);
+    }
+
+    #region find_cached_queries
+
+    public string FindCachedQueries(string? textPattern, string? objectName, string? schema, string orderBy, int top)
+    {
+        CheckRange(top, 1, MaxListedQueries, "top", 20);
+        if (!CachedQueryOrders.TryGetValue(orderBy, out var order))
+            throw new ToolInputException(
+                $"'{orderBy}' is not an ordering this tool knows.",
+                $"Use one of {string.Join(", ", CachedQueryOrders.Keys.Select(k => $"'{k}'"))}.",
+                new { order_by = "duration" });
+        if (textPattern is { Length: > MaxTextPatternLength })
+            throw new ToolInputException(
+                $"'text_pattern' is at most {MaxTextPatternLength} characters; {textPattern.Length} were given.",
+                "A distinctive fragment of the statement, such as a table and a column name, is enough to find it.",
+                new { text_pattern = "GenericSecurity" });
+        if (schema is not null && objectName is null)
+            throw new ToolInputException(
+                "'schema' narrows 'object_name' and means nothing without it.",
+                "Give object_name too, or leave schema empty. To find a statement by its text use text_pattern.",
+                new { object_name = "LoadPrices", schema = "Feeder" });
+        if (objectName is not null) ValidateIdentifier(objectName, "object_name");
+        if (schema is not null) ValidateIdentifier(schema, nameof(schema));
+
+        using var conn = OpenConnection();
+        var probe = ProbeAccess(conn);
+        if (!probe.ReadServerState) throw MissingServerState(ReadServerStateAccess(conn), "Reading the plan cache");
+
+        var modules = objectName is null ? null : ResolveModules(conn, objectName, schema, probe.ViewDefinition);
+        var withSpills = DmvsWithSpills(conn);
+        var unavailable = new List<UnavailableSection>();
+
+        var objectFilter = modules is null ? "" : $"AND st.objectid IN ({string.Join(", ", modules.Select(m => m.ObjectId))})";
+        var spills = withSpills.Contains("dm_exec_query_stats")
+            ? "s.total_spills, s.max_spills, s.last_spills"
+            : "CAST(NULL AS bigint), CAST(NULL AS bigint), CAST(NULL AS bigint)";
+
+        string serverTime;
+        var queries = new List<Dictionary<string, object?>>();
+        var matched = 0;
+        using (var cmd = CreateDiagnosticCommand(conn, $"""
+            SELECT CONVERT(varchar(40), SYSDATETIMEOFFSET(), 126);
+            WITH here AS (
+                SELECT qs.*
+                FROM sys.dm_exec_query_stats qs
+                CROSS APPLY (SELECT CONVERT(int, a.value) AS dbid
+                             FROM sys.dm_exec_plan_attributes(qs.plan_handle) a
+                             WHERE a.attribute = N'dbid') pa
+                WHERE pa.dbid = DB_ID()
+            ),
+            statements AS (
+                SELECT h.*, st.objectid, t.stmt
+                FROM here h
+                CROSS APPLY sys.dm_exec_sql_text(h.sql_handle) st
+                CROSS APPLY ({StatementTextSql("h", "st")}) t
+                WHERE (@pattern IS NULL OR t.stmt LIKE @pattern)
+                  AND (st.text IS NULL OR st.text NOT LIKE @self)
+                  {objectFilter}
+            )
+            SELECT TOP (@top)
+                   COUNT(*) OVER (),
+                   OBJECT_SCHEMA_NAME(s.objectid), OBJECT_NAME(s.objectid), s.objectid,
+                   LEFT(s.stmt, {ListedTextLength}), LEN(s.stmt),
+                   CONVERT(varchar(130), s.plan_handle, 1), s.statement_start_offset, s.statement_end_offset,
+                   CONVERT(varchar(18), s.query_hash, 1), CONVERT(varchar(18), s.query_plan_hash, 1),
+                   s.creation_time, DATEDIFF(MINUTE, s.creation_time, GETDATE()), s.last_execution_time, s.plan_generation_num,
+                   s.execution_count,
+                   s.total_elapsed_time, s.max_elapsed_time, s.last_elapsed_time,
+                   s.total_worker_time, s.max_worker_time, s.last_worker_time,
+                   s.total_logical_reads, s.max_logical_reads, s.last_logical_reads,
+                   s.total_physical_reads,
+                   s.total_rows, s.last_rows,
+                   s.min_dop, s.max_dop, s.last_dop,
+                   s.total_grant_kb, s.max_grant_kb, s.last_grant_kb, s.max_used_grant_kb,
+                   {spills},
+                   CAST(CASE WHEN s.stmt LIKE N'%OPTION%(%RECOMPILE%)%' THEN 1 ELSE 0 END AS bit)
+            FROM statements s
+            ORDER BY {order.Sql}, s.last_execution_time DESC, s.plan_handle, s.statement_start_offset;
+            """))
+        {
+            cmd.Parameters.Add(new SqlParameter("@top", SqlDbType.Int) { Value = top });
+            cmd.Parameters.Add(new SqlParameter("@pattern", SqlDbType.NVarChar, 4000) { Value = ContainsPattern(textPattern) });
+            cmd.Parameters.Add(new SqlParameter("@self", SqlDbType.NVarChar, 4000) { Value = ContainsPattern(DiagnosticMarker) });
+
+            using var reader = cmd.ExecuteReader();
+            reader.Read();
+            serverTime = reader.GetString(0);
+            reader.NextResult();
+            while (reader.Read())
+            {
+                matched = reader.GetInt32(0);
+                long Long(int i) => reader.IsDBNull(i) ? 0 : Convert.ToInt64(reader.GetValue(i), CultureInfo.InvariantCulture);
+                long? Nullable(int i) => reader.IsDBNull(i) ? null : Convert.ToInt64(reader.GetValue(i), CultureInfo.InvariantCulture);
+                var executions = Long(15);
+                double? Average(long total, double scale = 1) => executions > 0 ? Math.Round(total * scale / executions, 2) : null;
+                const double Ms = 0.001;
+
+                var query = new Dictionary<string, object?>
+                {
+                    ["object"] = QualifiedName(reader, 1, 2),
+                    ["object_id"] = ModuleId(reader, 3),
+                    ["statement_text"] = reader.IsDBNull(4) ? null : reader.GetString(4),
+                    ["statement_text_length"] = reader.IsDBNull(5) ? null : reader.GetValue(5),
+                    ["plan_handle"] = reader.GetString(6),
+                    ["statement_start_offset"] = reader.GetInt32(7),
+                    ["statement_end_offset"] = reader.GetInt32(8),
+                    ["query_hash"] = reader.IsDBNull(9) ? null : reader.GetString(9),
+                    ["query_plan_hash"] = reader.IsDBNull(10) ? null : reader.GetString(10),
+                    ["creation_time"] = reader.IsDBNull(11) ? null : reader.GetValue(11),
+                    ["plan_age_minutes"] = reader.IsDBNull(12) ? null : reader.GetValue(12),
+                    ["last_execution_time"] = reader.IsDBNull(13) ? null : reader.GetValue(13),
+                    ["plan_generation_num"] = Nullable(14),
+                    ["executions"] = executions,
+                    ["total_duration_ms"] = Math.Round(Long(16) * Ms, 2),
+                    ["avg_duration_ms"] = Average(Long(16), Ms),
+                    ["max_duration_ms"] = Math.Round(Long(17) * Ms, 2),
+                    ["last_duration_ms"] = Math.Round(Long(18) * Ms, 2),
+                    ["total_cpu_ms"] = Math.Round(Long(19) * Ms, 2),
+                    ["avg_cpu_ms"] = Average(Long(19), Ms),
+                    ["max_cpu_ms"] = Math.Round(Long(20) * Ms, 2),
+                    ["last_cpu_ms"] = Math.Round(Long(21) * Ms, 2),
+                    ["total_logical_reads"] = Long(22),
+                    ["avg_logical_reads"] = Average(Long(22)),
+                    ["max_logical_reads"] = Long(23),
+                    ["last_logical_reads"] = Long(24),
+                    ["total_physical_reads"] = Long(25),
+                    ["avg_physical_reads"] = Average(Long(25)),
+                    ["avg_rows"] = Average(Long(26)),
+                    ["last_rows"] = Nullable(27),
+                    ["min_dop"] = Nullable(28),
+                    ["max_dop"] = Nullable(29),
+                    ["last_dop"] = Nullable(30),
+                    ["avg_grant_kb"] = Average(Long(31)),
+                    ["max_grant_kb"] = Nullable(32),
+                    ["last_grant_kb"] = Nullable(33),
+                    ["max_used_grant_kb"] = Nullable(34),
+                    ["total_spill_pages"] = Nullable(35),
+                    ["max_spill_pages"] = Nullable(36),
+                    ["last_spill_pages"] = Nullable(37)
+                };
+                if (reader.GetBoolean(38)) query["option_recompile"] = true;
+                queries.Add(query);
+            }
+        }
+
+        var result = new Dictionary<string, object?>
+        {
+            ["server_time"] = serverTime,
+            ["order_by"] = orderBy.ToLowerInvariant(),
+            ["order"] = order.Description,
+            ["matched_count"] = matched,
+            ["query_count"] = queries.Count,
+            ["truncated"] = matched > queries.Count,
+            ["queries"] = queries
+        };
+
+        var notes = new List<string> { PlanCacheNote, PlanCacheDatabaseNote, LocalTimesNote };
+        if (queries.Any(q => q.ContainsKey("option_recompile")))
+            notes.Add("A statement with option_recompile is compiled at every run (OPTION (RECOMPILE)): the plan cache keeps "
+                      + "the figures of its last run alone, so executions is 1, and plan_generation_num counts its compilations.");
+        if (!withSpills.Contains("dm_exec_query_stats")) notes.Add(NoSpillsNote);
+        if (!probe.ViewDefinition) notes.Add(HiddenModulesNote);
+
+        if (modules is not null)
+        {
+            result["module_stats"] = TrySection(conn, "module_stats", unavailable,
+                () => ReadModuleStats(conn, modules, withSpills));
+            if (modules.Any(m => m.Type == "IF"))
+                notes.Add("An inline table-valued function has no statements of its own in the plan cache: SQL Server expands "
+                          + "it into each query that calls it, and those count where they run.");
+            var recompiled = modules.Where(m => m.Recompiled).Select(m => $"{m.Schema}.{m.Name}").ToList();
+            if (recompiled.Count > 0)
+                notes.Add($"{string.Join(", ", recompiled)} {(recompiled.Count == 1 ? "is" : "are")} created WITH RECOMPILE: "
+                          + "SQL Server compiles it at every run and caches no plan for it, so the plan cache never holds its "
+                          + "statements. The Query Store records them where it is on: find_query_store_queries finds them.");
+            if (queries.Count == 0 && modules.Any(m => !m.Recompiled && m.Type != "IF"))
+                notes.Add("Nothing of it is in the plan cache now: it has not run since its plan left the cache, or since SQL "
+                          + "Server started.");
+        }
+
+        result["notes"] = notes;
+        if (unavailable.Count > 0)
+        {
+            var visibility = Visibility(UnavailableNotes(unavailable, ServerStateSectionNote), unavailable.Any(u => u.Denied));
+            visibility["unavailable"] = unavailable;
+            result["visibility"] = visibility;
+        }
+
+        return JsonSerializer.Serialize(result);
+    }
+
+    /// <summary>
+    /// The text of one statement out of its batch, as a derived table with the column stmt. The offsets count bytes
+    /// of Unicode text from 0, and -1 ends at the end of the batch.
+    /// </summary>
+    private static string StatementTextSql(string statsAlias, string textAlias) => $"""
+        SELECT SUBSTRING({textAlias}.text, {statsAlias}.statement_start_offset / 2 + 1,
+                         (CASE WHEN {statsAlias}.statement_end_offset = -1
+                                    OR {statsAlias}.statement_end_offset < {statsAlias}.statement_start_offset
+                               THEN DATALENGTH({textAlias}.text)
+                               ELSE {statsAlias}.statement_end_offset END
+                          - {statsAlias}.statement_start_offset) / 2 + 1) AS stmt
+        """;
+
+    /// <summary>
+    /// The stats DMVs, among those of the plan cache, that count spills: the columns came with SQL Server 2017 CU3,
+    /// and sys.dm_exec_function_stats has none even on SQL Server 2025.
+    /// </summary>
+    private HashSet<string> DmvsWithSpills(SqlConnection conn) =>
+        ReadStrings(conn, DiagnosticMarker + """
+
+            SELECT OBJECT_NAME(c.object_id)
+            FROM sys.all_columns c
+            WHERE c.name = 'total_spills'
+              AND c.object_id IN (OBJECT_ID('sys.dm_exec_query_stats'), OBJECT_ID('sys.dm_exec_procedure_stats'),
+                                  OBJECT_ID('sys.dm_exec_function_stats'), OBJECT_ID('sys.dm_exec_trigger_stats'));
+            """).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The module's own figures, from the DMV of its kind: a procedure's, a scalar or multi-statement function's, a
+    /// trigger's. An inline function has none, since it is expanded into the queries that call it. A module has a row per
+    /// plan cached for it, as one per set of SET options.
+    /// </summary>
+    private List<Dictionary<string, object?>> ReadModuleStats(SqlConnection conn, List<ModuleRef> modules, HashSet<string> withSpills)
+    {
+        var branches = new List<string>();
+        void Add(string kind, string dmv, string[] types)
+        {
+            var ids = modules.Where(m => types.Contains(m.Type)).Select(m => m.ObjectId).ToList();
+            if (ids.Count == 0) return;
+            var spills = withSpills.Contains(dmv) ? "m.total_spills" : "CAST(NULL AS bigint)";
+            branches.Add($"""
+                SELECT '{kind}', m.object_id, OBJECT_SCHEMA_NAME(m.object_id), OBJECT_NAME(m.object_id),
+                       m.cached_time, DATEDIFF(MINUTE, m.cached_time, GETDATE()), m.last_execution_time, m.execution_count,
+                       m.total_elapsed_time, m.max_elapsed_time, m.last_elapsed_time,
+                       m.total_worker_time, m.max_worker_time, m.last_worker_time,
+                       m.total_logical_reads, m.max_logical_reads, m.last_logical_reads,
+                       m.total_physical_reads, {spills},
+                       CONVERT(varchar(130), m.plan_handle, 1)
+                FROM sys.{dmv} m
+                WHERE m.database_id = DB_ID() AND m.object_id IN ({string.Join(", ", ids)})
+                """);
+        }
+        Add("procedure", "dm_exec_procedure_stats", ["P"]);
+        Add("function", "dm_exec_function_stats", ["FN", "TF"]);
+        Add("trigger", "dm_exec_trigger_stats", ["TR"]);
+
+        var stats = new List<Dictionary<string, object?>>();
+        if (branches.Count == 0) return stats;
+
+        using var cmd = CreateDiagnosticCommand(conn, string.Join("\nUNION ALL\n", branches) + "\nORDER BY 9 DESC;");
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            long Long(int i) => reader.IsDBNull(i) ? 0 : Convert.ToInt64(reader.GetValue(i), CultureInfo.InvariantCulture);
+            var executions = Long(7);
+            double? Average(long total, double scale = 1) => executions > 0 ? Math.Round(total * scale / executions, 2) : null;
+            const double Ms = 0.001;
+            stats.Add(new Dictionary<string, object?>
+            {
+                ["kind"] = reader.GetString(0),
+                ["object"] = QualifiedName(reader, 2, 3),
+                ["object_id"] = reader.GetInt32(1),
+                ["cached_time"] = reader.IsDBNull(4) ? null : reader.GetValue(4),
+                ["plan_age_minutes"] = reader.IsDBNull(5) ? null : reader.GetValue(5),
+                ["last_execution_time"] = reader.IsDBNull(6) ? null : reader.GetValue(6),
+                ["executions"] = executions,
+                ["total_duration_ms"] = Math.Round(Long(8) * Ms, 2),
+                ["avg_duration_ms"] = Average(Long(8), Ms),
+                ["max_duration_ms"] = Math.Round(Long(9) * Ms, 2),
+                ["last_duration_ms"] = Math.Round(Long(10) * Ms, 2),
+                ["total_cpu_ms"] = Math.Round(Long(11) * Ms, 2),
+                ["avg_cpu_ms"] = Average(Long(11), Ms),
+                ["max_cpu_ms"] = Math.Round(Long(12) * Ms, 2),
+                ["last_cpu_ms"] = Math.Round(Long(13) * Ms, 2),
+                ["total_logical_reads"] = Long(14),
+                ["avg_logical_reads"] = Average(Long(14)),
+                ["max_logical_reads"] = Long(15),
+                ["last_logical_reads"] = Long(16),
+                ["avg_physical_reads"] = Average(Long(17)),
+                ["total_spill_pages"] = reader.IsDBNull(18) ? null : reader.GetInt64(18),
+                ["plan_handle"] = reader.GetString(19)
+            });
+        }
+        return stats;
+    }
+
+    /// <summary>
+    /// As <see cref="TryDmvSection"/>, for a section read by code of its own: the section comes back null, and
+    /// 'visibility.unavailable' says why, unless the error closed the connection.
+    /// </summary>
+    internal static T? TrySection<T>(SqlConnection conn, string section, List<UnavailableSection> unavailable, Func<T> read)
+        where T : class
+    {
+        try
+        {
+            return read();
+        }
+        catch (SqlException ex) when (conn.State == ConnectionState.Open)
+        {
+            unavailable.Add(UnavailableSection.From(section, ex));
+            return null;
+        }
+    }
+
+    #endregion
+
+    #region get_query_plan_summary, from the plan cache
+
+    /// <summary>
+    /// The bytes of a plan handle written as find_cached_queries and get_active_requests write it: 0x and two
+    /// hexadecimal digits a byte. The 0x may be left out. It is checked here, and sent as a typed varbinary(64)
+    /// parameter, never as text.
+    /// </summary>
+    internal static byte[] ParsePlanHandle(string text)
+    {
+        var digits = text.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? text[2..] : text;
+        if (digits.Length > 0 && digits.Length % 2 == 0 && digits.Length <= MaxPlanHandleBytes * 2
+            && digits.All(char.IsAsciiHexDigit))
+            return Convert.FromHexString(digits);
+
+        var shown = text.Length <= 140 ? text : text[..140] + "…";
+        throw new ToolInputException(
+            $"'plan_handle' must be a plan handle as find_cached_queries and get_active_requests write it: 0x and two "
+            + $"hexadecimal digits a byte, at most {MaxPlanHandleBytes} bytes. '{shown}' is not one.",
+            "Copy plan_handle from one of those answers, as it is.",
+            new { plan_handle = "0x0600050074D4A10850A1DA6E2E02000001000000000000000000000000000000000000000000000000000000" });
+    }
+
+    /// <summary>
+    /// The offsets of one statement in a batch, as the plan cache gives them: bytes of Unicode text from 0, so even,
+    /// with -1 for the end of the batch. 0 and -1 are the whole batch, and every statement of its plan.
+    /// </summary>
+    internal static void CheckStatementOffsets(int start, int end)
+    {
+        if (start < 0 || start % 2 != 0)
+            throw new ToolInputException(
+                $"'statement_start_offset' is {start}, and a statement starts at 0 or at an even number of bytes into its batch.",
+                "Pass statement_start_offset as find_cached_queries or get_active_requests return it, or leave it out "
+                + "with statement_end_offset for every statement of the plan.",
+                new { statement_start_offset = 0, statement_end_offset = -1 });
+        if (end != -1 && (end <= start || end % 2 != 0))
+            throw new ToolInputException(
+                $"'statement_end_offset' is {end}, and a statement ends at an even number of bytes past its start, "
+                + $"{start}, or at -1, the end of the batch.",
+                "Pass statement_end_offset as find_cached_queries or get_active_requests return it, or leave it out "
+                + "with statement_start_offset for every statement of the plan.",
+                new { statement_start_offset = 0, statement_end_offset = -1 });
+    }
+
+    /// <summary>The summary of a plan in the plan cache: all of it, or the one statement the offsets pick out of it.</summary>
+    private string GetCachedPlanSummary(byte[] handle, int start, int end, int statement, int maxOperators)
+    {
+        var whole = start == 0 && end == -1;
+        var shown = "0x" + Convert.ToHexString(handle);
+
+        using var conn = OpenConnection();
+        var access = ReadServerStateAccess(conn);
+        if (!access.Granted) throw MissingServerState(access, "Reading a plan from the plan cache");
+
+        var found = false;
+        string? planXml = null;
+        Dictionary<string, object?> source;
+        string? otherDatabase = null;
+        using (var cmd = CreateDiagnosticCommand(conn, """
+            SELECT tp.query_plan, DB_NAME(tp.dbid), CAST(CASE WHEN tp.dbid = DB_ID() THEN 1 ELSE 0 END AS bit),
+                   st.objectid, OBJECT_SCHEMA_NAME(st.objectid, st.dbid), OBJECT_NAME(st.objectid, st.dbid),
+                   cp.objtype, cp.usecounts, qs.creation_time, qs.last_execution_time
+            FROM sys.dm_exec_text_query_plan(@handle, @start, @end) tp
+            OUTER APPLY sys.dm_exec_sql_text(@handle) st
+            OUTER APPLY (SELECT TOP (1) c.objtype, c.usecounts FROM sys.dm_exec_cached_plans c WHERE c.plan_handle = @handle) cp
+            OUTER APPLY (SELECT MIN(q.creation_time) AS creation_time, MAX(q.last_execution_time) AS last_execution_time
+                         FROM sys.dm_exec_query_stats q
+                         WHERE q.plan_handle = @handle
+                           AND (@whole = 1 OR (q.statement_start_offset = @start AND q.statement_end_offset = @end))) qs;
+            """))
+        {
+            cmd.Parameters.Add(new SqlParameter("@handle", SqlDbType.VarBinary, MaxPlanHandleBytes) { Value = handle });
+            cmd.Parameters.Add(new SqlParameter("@start", SqlDbType.Int) { Value = start });
+            cmd.Parameters.Add(new SqlParameter("@end", SqlDbType.Int) { Value = end });
+            cmd.Parameters.Add(new SqlParameter("@whole", SqlDbType.Bit) { Value = whole });
+
+            source = new Dictionary<string, object?> { ["kind"] = "plan_cache", ["plan_handle"] = shown };
+            if (!whole)
+            {
+                source["statement_start_offset"] = start;
+                source["statement_end_offset"] = end;
+            }
+
+            try
+            {
+                using var reader = cmd.ExecuteReader();
+                if (reader.Read())
+                {
+                    found = true;
+                    planXml = reader.IsDBNull(0) ? null : reader.GetString(0);
+                    var database = reader.IsDBNull(1) ? null : reader.GetString(1);
+                    if (!reader.IsDBNull(2) && !reader.GetBoolean(2)) otherDatabase = database;
+                    source["database"] = database;
+                    source["object"] = QualifiedName(reader, 4, 5);
+                    source["object_id"] = ModuleId(reader, 3);
+                    source["plan_type"] = reader.IsDBNull(6) ? null : reader.GetString(6);
+                    source["use_count"] = reader.IsDBNull(7) ? null : reader.GetValue(7);
+                    source["creation_time"] = reader.IsDBNull(8) ? null : reader.GetValue(8);
+                    source["last_execution_time"] = reader.IsDBNull(9) ? null : reader.GetValue(9);
+                    source["note"] = CachedPlanNote;
+                }
+            }
+            catch (SqlException ex) when (ex.Number == 569)
+            {
+                throw new ToolInputException(
+                    $"SQL Server says {shown} is not a valid plan handle (error 569): {ex.Message}",
+                    "Copy plan_handle as find_cached_queries or get_active_requests return it.",
+                    null);
+            }
+        }
+
+        if (!found)
+            throw new ToolInputException(
+                $"No plan with plan_handle {shown} is in the plan cache now.",
+                "SQL Server evicts plans under memory pressure, and drops a plan when it recompiles, when a statistic it "
+                + "used is updated, on DBCC FREEPROCCACHE and on a restart. Call find_cached_queries, or "
+                + "get_active_requests, again for the handle of the plan in use now.",
+                null);
+
+        if (planXml is null)
+            throw whole
+                ? new ToolInputException(
+                    $"The plan cache holds plan_handle {shown}, but SQL Server returned no plan text for it.",
+                    "A stub, which SQL Server keeps in place of the plan of an ad hoc batch that ran once while 'optimize "
+                    + "for ad hoc workloads' is on, has no plan; nor does a plan whose XML SQL Server cannot produce. Nothing "
+                    + "in the call is wrong.",
+                    null)
+                : new ToolInputException(
+                    $"The plan cache holds plan_handle {shown}, but no statement of it starts at offset {start} and ends at {end}.",
+                    "Pass statement_start_offset and statement_end_offset exactly as find_cached_queries or get_active_requests "
+                    + "return them with this plan_handle (-1 is the end of the batch), or leave both out for every statement "
+                    + "of the plan.",
+                    null);
+
+        var summary = ShowplanSummary.Summarize([planXml], maxOperators, statement);
+        var result = new Dictionary<string, object?>
+        {
+            ["source"] = source,
+            ["plan_xml_length"] = planXml.Length
+        };
+        foreach (var (key, value) in summary) result[key] = value;
+
+        var notes = new List<string>();
+        if (otherDatabase is not null)
+            notes.Add($"This plan was compiled in database {otherDatabase}, not in the one this connection reads.");
+        if (StatementIndexNote(summary) is { } index) notes.Add(index);
+        if (notes.Count > 0) result["notes"] = notes;
+        return JsonSerializer.Serialize(result);
+    }
+
+    /// <summary>What to do when a plan holds more statements than the summary shows in full, or null when it does not.</summary>
+    private static string? StatementIndexNote(Dictionary<string, object?> summary) =>
+        summary["statements_truncated"] is true
+            ? $"The plan holds {summary["statement_count"]} statements: 'statements' shows the {ShowplanSummary.MaxStatements} "
+              + "costliest, in the order they run, and 'statement_index' lists every one. Pass a statement_number as "
+              + "'statement' for that statement alone."
+            : null;
+
+    #endregion
+}

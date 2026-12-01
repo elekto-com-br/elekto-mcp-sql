@@ -542,30 +542,103 @@ public sealed class SqlTools
         => ToolResponse.Guard(nameof(get_query_store_history), () => GetReader(database).GetQueryStoreHistory(
             query_id, days, Optional(granularity) ?? "day"));
 
+    [McpServerTool(Title = "Find statements in the plan cache", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description(
+        "Lists this database's statements in SQL Server's plan cache, leaving out this server's own diagnostic queries, " +
+        "with what their runs cost since each plan was cached: per statement, when its plan was compiled and how many " +
+        "times (plan_generation_num), its last run, executions, total, average, maximum and last duration, CPU and " +
+        "logical reads, physical reads, rows, degree of parallelism, memory grant and spills, the query and plan hashes, " +
+        "the first 300 characters of the statement, and the plan_handle with the statement's offsets, which " +
+        "get_query_plan_summary takes. With object_name, the statements of that procedure, function or trigger, and its " +
+        "own totals. Use it when a query is slow and the Query Store is off, as it is by default before SQL Server 2022, " +
+        "or to see the plan in use now. The cache keeps no history: a plan evicted, recompiled or lost to a restart takes " +
+        "its figures with it, so where the Query Store is on use find_query_store_queries and get_query_store_history for " +
+        "what changed over days. Needs VIEW SERVER STATE (2022+: VIEW SERVER PERFORMANCE STATE).")]
+    public string find_cached_queries(
+        [Description("Name of the database as registered in the configuration.")]
+        string database,
+        [Description("Part of the statement's text, matched anywhere in it as written: brackets, % and _ are plain " +
+                     "characters, so a fragment copied from a statement_text finds it. At most 1000 characters. " +
+                     "Empty means any text. Example: '[dbo].[GenericSecurity]'")]
+        string text_pattern = "",
+        [Description("Procedure, function or trigger whose statements to list, bare, with no schema prefix; the answer " +
+                     "then adds its own totals in module_stats. Empty means any statement, inside a module or not. " +
+                     "Example: 'AutoRegisterEquity'")]
+        string object_name = "",
+        [Description("Schema of object_name, which it needs. Empty searches every schema. Example: 'AutoRegister'")]
+        string schema = "",
+        [Description("'duration' (default): the most total time since the plan was cached; 'cpu', 'logical_reads' or " +
+                     "'physical_reads': the most of that in total; 'executions': the most run; 'avg_duration': the " +
+                     "slowest execution on average; 'recompiles': the highest plan_generation_num; 'newest': the plans " +
+                     "compiled most recently.")]
+        string order_by = "duration",
+        [Description("Most statements to return (default 20, at most 100).")]
+        int top = 20)
+        => ToolResponse.Guard(nameof(find_cached_queries), () => GetReader(database).FindCachedQueries(
+            Optional(text_pattern), Optional(object_name), Optional(schema), Optional(order_by) ?? "duration", top));
+
+    [McpServerTool(Title = "Requests running now and who blocks them", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description(
+        "Shows what runs in this database now: each request of a user session but this tool's own, with its status, " +
+        "command, start and elapsed time, CPU and reads, the current wait and the resource it waits on (with the table " +
+        "and index, where this database's catalog names them), the session blocking it, open transactions and when the " +
+        "oldest began, degree of parallelism, memory grant, the procedure and the current statement (300 characters), " +
+        "query_hash, and the plan_handle with the statement's offsets for get_query_plan_summary; plus each chain of " +
+        "blocking up to its head, the session that blocks without being blocked, which can be idle with a transaction " +
+        "left open, or in another database, with the last batch it sent. Use it when something is slow or stuck right " +
+        "now; for what ran before use find_cached_queries or the Query Store tools, such as find_query_store_queries. It " +
+        "shows other sessions' login, host name, program and SQL text, which can carry literal values. Needs VIEW SERVER " +
+        "STATE (2022+: VIEW SERVER PERFORMANCE STATE): without it SQL Server shows a login its own session alone, so the " +
+        "call fails, naming the GRANT, rather than report nothing running.")]
+    public string get_active_requests(
+        [Description("Name of the database as registered in the configuration.")]
+        string database,
+        [Description("Most requests to list, the longest running first (default 50, at most 200). The blocking chains " +
+                     "cover every request of the database, whatever the limit.")]
+        int top = 50)
+        => ToolResponse.Guard(nameof(get_active_requests), () => GetReader(database).GetActiveRequests(top));
+
     [McpServerTool(Title = "Execution plan summary", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
-        "Summarizes one Query Store execution plan instead of returning its XML, which can run to hundreds of " +
-        "thousands of characters. Per statement (an IF or WHILE condition and each cursor operation count as " +
+        "Summarizes one execution plan instead of returning its XML, which can run to hundreds of thousands of " +
+        "characters: a Query Store plan by plan_id, or a plan in the plan cache by plan_handle, whole or the one " +
+        "statement its offsets pick out. Per statement (an IF or WHILE condition and each cursor operation count as " +
         "one): estimated rows and cost, cardinality estimator version, whether the plan is parallel and why " +
         "not when it is serial, memory grant, the parameter values the plan was compiled for, the statistics the " +
         "optimizer used with their last update and modifications, the warnings, each with the operator it is " +
         "on (implicit conversions, missing statistics or join predicates), missing-index suggestions, and the " +
         "operators as a compact tree with object, index, seek, scan or lookup, predicates and join keys, " +
-        "estimated rows and share of the cost. A Query Store plan is the estimated plan, so nothing measured " +
-        "at run time, such as spills, is in it. Use " +
-        "it with a plan_id from get_query_store_history or list_query_store_regressions, and compare two plans " +
-        "of a query by summarizing each; for the statistics themselves use get_table_statistics.")]
+        "estimated rows and share of the cost. Query Store and cached plans are estimated plans, so nothing " +
+        "measured at run time, such as spills, is in them. Use it with a plan_id from get_query_store_history or " +
+        "list_query_store_regressions, or a plan_handle from find_cached_queries or get_active_requests, and compare " +
+        "two plans of a query by summarizing each; for the statistics themselves use get_table_statistics. A " +
+        "plan_handle needs VIEW SERVER STATE (2022+: VIEW SERVER PERFORMANCE STATE).")]
     public string get_query_plan_summary(
         [Description("Name of the database as registered in the configuration.")]
         string database,
-        [Description("Query Store plan id, from get_query_store_history or list_query_store_regressions.")]
-        long plan_id,
+        [Description("Query Store plan id, from get_query_store_history or list_query_store_regressions. 0 (default) " +
+                     "when plan_handle is given instead.")]
+        long plan_id = 0,
+        [Description("A plan in the plan cache, as find_cached_queries or get_active_requests write its plan_handle: 0x " +
+                     "and hexadecimal digits. Empty when plan_id is given instead. A plan the cache has dropped since is " +
+                     "reported as gone; those tools give the handle of the plan in use now.")]
+        string plan_handle = "",
+        [Description("With plan_handle, where the statement starts in its batch, as find_cached_queries or " +
+                     "get_active_requests return it, to summarize that statement alone. Leave it at 0, and " +
+                     "statement_end_offset at -1, for every statement of the plan.")]
+        int statement_start_offset = 0,
+        [Description("With plan_handle, where the statement ends, as those tools return it; -1 (the default) is the " +
+                     "end of the batch.")]
+        int statement_end_offset = -1,
+        [Description("Number of one statement to return alone, its statement_number. 0 (default) returns every " +
+                     "statement, or the 20 costliest, with statement_index listing them all, when there are more.")]
+        int statement = 0,
         [Description("How many of the costliest operators to keep per statement (default 40, at most 200). " +
                      "Every operator above them comes too, so that the tree reads from the root, and " +
                      "operators_shown can exceed this.")]
         int max_operators = 40)
         => ToolResponse.Guard(nameof(get_query_plan_summary), () => GetReader(database).GetQueryPlanSummary(
-            plan_id, max_operators));
+            plan_id, Optional(plan_handle), statement_start_offset, statement_end_offset, statement, max_operators));
 
     [McpServerTool(Title = "Estimated plan of a procedure or a query", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(

@@ -151,6 +151,7 @@ public class AccessReportTests
     [TestCase(262)]
     [TestCase(297)]
     [TestCase(300)]
+    [TestCase(371)]
     [TestCase(916)]
     [TestCase(15562)]
     public void ErrorHint_PermissionErrors_PointToCheckPermissions(int number) =>

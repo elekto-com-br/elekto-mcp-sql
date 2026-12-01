@@ -386,12 +386,21 @@ public sealed partial class SchemaReader
     }
 
     /// <summary>The procedures, functions and triggers called <paramref name="name"/>, whose statements the Query Store attributes to them.</summary>
-    private List<int> ResolveModuleIds(SqlConnection conn, string name, string? schema, bool viewDefinition)
+    private List<int> ResolveModuleIds(SqlConnection conn, string name, string? schema, bool viewDefinition) =>
+        ResolveModules(conn, name, schema, viewDefinition).Select(m => m.ObjectId).ToList();
+
+    /// <summary>A procedure, function or trigger, with its sys.objects type: P, FN, IF, TF or TR.</summary>
+    /// <param name="Recompiled">Created WITH RECOMPILE: compiled at every run, so the plan cache never holds it.</param>
+    private sealed record ModuleRef(int ObjectId, string Type, string Schema, string Name, bool Recompiled);
+
+    /// <summary>The procedures, functions and triggers called <paramref name="name"/>, with their types.</summary>
+    private List<ModuleRef> ResolveModules(SqlConnection conn, string name, string? schema, bool viewDefinition)
     {
-        using var cmd = CreateCommand(conn, """
-            SELECT o.object_id
+        using var cmd = CreateDiagnosticCommand(conn, """
+            SELECT o.object_id, o.type, s.name, o.name, CAST(ISNULL(m.is_recompiled, 0) AS bit)
             FROM sys.objects o
             JOIN sys.schemas s ON s.schema_id = o.schema_id
+            LEFT JOIN sys.sql_modules m ON m.object_id = o.object_id
             WHERE o.name = @name
               AND (@schema IS NULL OR s.name = @schema)
               AND o.type IN ('P', 'FN', 'IF', 'TF', 'TR');
@@ -399,11 +408,13 @@ public sealed partial class SchemaReader
         cmd.Parameters.AddWithValue("@name", name);
         cmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
 
-        var ids = new List<int>();
+        var modules = new List<ModuleRef>();
         using (var reader = cmd.ExecuteReader())
-            while (reader.Read()) ids.Add(reader.GetInt32(0));
+            while (reader.Read())
+                modules.Add(new ModuleRef(reader.GetInt32(0), reader.GetString(1).Trim(), reader.GetString(2), reader.GetString(3),
+                    reader.GetBoolean(4)));
 
-        if (ids.Count > 0) return ids;
+        if (modules.Count > 0) return modules;
 
         var where = schema is null ? "" : $" in schema '{schema}'";
         throw new ToolInputException(
@@ -966,9 +977,45 @@ public sealed partial class SchemaReader
 
     #region get_query_plan_summary
 
-    public string GetQueryPlanSummary(long planId, int maxOperators)
+    /// <summary>
+    /// The summary of one plan: a Query Store plan by its plan_id, or a plan in the plan cache by its handle, whole or
+    /// the one statement its offsets pick out. Exactly one of <paramref name="planId"/> and <paramref name="planHandle"/>
+    /// is given.
+    /// </summary>
+    public string GetQueryPlanSummary(
+        long planId, string? planHandle, int statementStartOffset, int statementEndOffset, int statement, int maxOperators)
     {
         CheckRange(maxOperators, 1, 200, "max_operators", 40);
+        CheckStatementNumber(statement);
+        if (planId < 0)
+            throw new ToolInputException(
+                $"'plan_id' is {planId}, and Query Store plan ids start at 1.",
+                "Pass a plan_id from get_query_store_history or list_query_store_regressions, or a plan_handle instead.",
+                new { plan_id = 1 });
+
+        if ((planId > 0) == (planHandle is not null))
+            throw new ToolInputException(
+                planHandle is null
+                    ? "Give either 'plan_id', a Query Store plan, or 'plan_handle', a plan in the plan cache."
+                    : "Give 'plan_id' or 'plan_handle', not both.",
+                "plan_id comes from get_query_store_history or list_query_store_regressions; plan_handle, with the offsets "
+                + "of one statement, from find_cached_queries or get_active_requests.",
+                new { plan_id = 1 });
+
+        if (planHandle is not null)
+        {
+            var handle = ParsePlanHandle(planHandle);
+            CheckStatementOffsets(statementStartOffset, statementEndOffset);
+            return GetCachedPlanSummary(handle, statementStartOffset, statementEndOffset, statement, maxOperators);
+        }
+
+        if (statementStartOffset != 0 || statementEndOffset != -1)
+            throw new ToolInputException(
+                "'statement_start_offset' and 'statement_end_offset' pick a statement out of a plan in the plan cache, and "
+                + "go with 'plan_handle'.",
+                "A Query Store plan is the plan of one statement already; to pick one of several, pass its number as "
+                + "'statement'.",
+                new { plan_id = planId });
 
         using var conn = OpenConnection();
         var store = OpenQueryStore(conn);
@@ -1010,7 +1057,7 @@ public sealed partial class SchemaReader
         if (string.IsNullOrEmpty(planXml))
             throw new ToolInputException($"The Query Store holds no plan text for plan_id {planId}.", null, null);
 
-        var summary = ShowplanSummary.Summarize(planXml, maxOperators);
+        var summary = ShowplanSummary.Summarize([planXml], maxOperators, statement);
         var result = new Dictionary<string, object?>
         {
             ["source"] = source,
@@ -1022,6 +1069,16 @@ public sealed partial class SchemaReader
     }
 
     #endregion
+
+    /// <summary>A statement number, as statement_number gives it, or 0 for every statement.</summary>
+    private static void CheckStatementNumber(int statement)
+    {
+        if (statement >= 0) return;
+        throw new ToolInputException(
+            $"'statement' is the number of one statement, from 1; {statement} was given.",
+            "Omit it, or pass 0, for every statement.",
+            new { statement = 0 });
+    }
 
     private static void CheckRange(int value, int min, int max, string name, int usual)
     {
