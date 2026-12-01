@@ -101,6 +101,13 @@ public class EstimatedPlanInputTests
     }
 
     [Test]
+    public void Query_NextValueFor_GivesAnExampleOfItsOwnParameter() =>
+        Assert.That(
+            (Assert.Throws<ToolInputException>(() => ClauseValidator.RequireSelectQuery("SELECT NEXT VALUE FOR dbo.Sequencia"))!
+                .Example as IDictionary<string, string>)?.Keys,
+            Is.EquivalentTo(new[] { "query" }));
+
+    [Test]
     public void Query_Exec_PointsToTheProcedureMode() =>
         Assert.That(Assert.Throws<ToolInputException>(() => ClauseValidator.RequireSelectQuery("EXEC dbo.sp_ObterInstrumento 1"))!.Hint,
             Does.Contain("'procedure'"));
@@ -203,6 +210,14 @@ public class EstimatedPlanInputTests
             new ProcedureArgument("@k", ProcedureArgumentKind.Value, "-3")
         }));
     }
+
+    /// <remarks>SQL Server reads $-5 and $ -5 as -5.0000, and -$-5 as 5.0000.</remarks>
+    [TestCase("@a = $-5", "-5", TestName = "Parameters_MoneyWithItsSignAfterTheSymbol_KeepsTheSign")]
+    [TestCase("@a = $ -5", "-5", TestName = "Parameters_MoneyWithASpaceBeforeItsSign_KeepsTheSign")]
+    [TestCase("@a = -$-5", "5", TestName = "Parameters_NegatedNegativeMoney_IsPositive")]
+    [TestCase("@a = -$5", "-5", TestName = "Parameters_NegatedMoney_IsNegative")]
+    public void Parameters_SignedMoney_IsReadAsSqlServerReadsIt(string parameters, string expected) =>
+        Assert.That(ClauseValidator.RequireArgumentList(parameters).Single().Text, Is.EqualTo(expected));
 
     [Test]
     public void Parameters_WithAComment_KeepTheValueOnly() =>

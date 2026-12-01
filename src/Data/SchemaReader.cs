@@ -1536,8 +1536,7 @@ public sealed partial class SchemaReader
         var names = clauses.SelectMany(c => c.Names.Names).Distinct(StringComparer.Ordinal).ToList();
         if (names.Count == 0) return;
 
-        var catalogs = clauses.SelectMany(c => c.Names.Databases)
-            .Distinct(StringComparer.Ordinal)
+        var catalogs = EnterableDatabases(conn, clauses.SelectMany(c => c.Names.Databases).Distinct(StringComparer.Ordinal).ToList())
             .Select(database => $"[{database.Replace("]", "]]")}].sys.all_objects")
             .Prepend("sys.all_objects")
             .ToList();
@@ -1572,6 +1571,28 @@ public sealed partial class SchemaReader
                 throw ClauseValidator.ReadAsRefusedFunction(parameter, name, reader.GetString(1));
             } while (reader.NextResult());
         }
+    }
+
+    /// <summary>
+    /// The databases, among <paramref name="databases"/>, that exist and that the login may enter. A name in any
+    /// other reaches nothing: SQL Server refuses the command that holds it, saying why, while asking that database's
+    /// sys.all_objects would fail with an error about a name the caller never wrote.
+    /// </summary>
+    private List<string> EnterableDatabases(SqlConnection conn, List<string> databases)
+    {
+        var enterable = new List<string>();
+        foreach (var chunk in databases.Chunk(NamesPerCheck))
+        {
+            var values = string.Join(", ", chunk.Select((_, i) => $"({i}, @d{i})"));
+            using var cmd = CreateCommand(conn,
+                $"SELECT i.ordinal FROM (VALUES {values}) AS i(ordinal, name) WHERE LEN(i.name) <= 128 AND HAS_DBACCESS(i.name) = 1;");
+            for (var i = 0; i < chunk.Length; i++)
+                cmd.Parameters.Add(new SqlParameter($"@d{i}", SqlDbType.NVarChar, -1) { Value = chunk[i] });
+
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read()) enterable.Add(chunk[reader.GetInt32(0)]);
+        }
+        return enterable;
     }
 
     private static List<string> ParseIdentifierList(string? list, string parameterName = "identifier")

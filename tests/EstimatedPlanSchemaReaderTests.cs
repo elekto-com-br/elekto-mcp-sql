@@ -2,6 +2,7 @@
 // This software is provided "as is", without warranty of any kind. Use at your own risk.
 // See the LICENSE file for the full license text.
 
+using System.Data;
 using System.Text.Json;
 using Elekto.Mcp.Sql.Data;
 using Elekto.Mcp.Sql.Tests.Infrastructure;
@@ -85,6 +86,9 @@ public class EstimatedPlanSchemaReaderTests
             SELECT COUNT(*) AS OuterTotal FROM dbo.Quote WHERE ReferenceDate > @d;
             """);
         Execute(conn, "CREATE PROCEDURE dbo.DeleteDay @d DATE AS DELETE FROM dbo.Quote WHERE ReferenceDate = @d;");
+        Execute(conn, "CREATE PROCEDURE dbo.QuoteByHash @h VARBINARY(16) AS SELECT COUNT(*) FROM dbo.Quote WHERE CAST(QuoteId AS VARBINARY(16)) = @h;");
+        Execute(conn, "CREATE PROCEDURE dbo.QuoteCached @d DATE AS SELECT COUNT(*) FROM dbo.Quote WHERE ReferenceDate = @d;");
+        Execute(conn, "CREATE PROCEDURE dbo.QuoteWithStamp @id INT, @stamp TIMESTAMP AS SELECT COUNT(*) FROM dbo.Quote WHERE QuoteId = @id;");
         Execute(conn, $"""
             DECLARE @sql nvarchar(max) = N'CREATE PROCEDURE dbo.LongProc @d DATE AS SET NOCOUNT ON;' + CHAR(10);
             DECLARE @i int = 1;
@@ -277,6 +281,68 @@ public class EstimatedPlanSchemaReaderTests
     }
 
     [Test]
+    public void Procedure_BinaryValueWithTrailingSpaces_IsPassedAsItsBytes()
+    {
+        var plan = Plan("QuoteByHash", "@h = '0x01 '");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(Passed(plan, "@h").GetProperty("value").GetString(), Is.EqualTo("0x01"));
+            Assert.That(CompiledValues(plan.GetProperty("statements")[0])["@h"], Is.EqualTo("0x01"));
+        });
+    }
+
+    [Test]
+    public void Procedure_BinaryValueThatDoesNotConvert_IsToldHowToWriteOneForAParameter()
+    {
+        var ex = Assert.Throws<ToolInputException>(() => Plan("QuoteByHash", "@h = 'AB01'"));
+
+        Assert.That(ex!.Hint, Does.Contain("0x prefix").And.Not.Contain("histogram"));
+    }
+
+    /// <remarks>
+    /// Under SHOWPLAN, SQL Server answers a procedure that has a plan in the plan cache with that plan, compiled
+    /// for the values of the run that cached it.
+    /// </remarks>
+    [Test]
+    public void Procedure_WithAPlanInTheCache_SaysThePlanCameFromIt()
+    {
+        using (var conn = new SqlConnection(_db.ConnectionString))
+        {
+            conn.Open();
+            using var run = new SqlCommand("dbo.QuoteCached", conn) { CommandType = CommandType.StoredProcedure };
+            run.Parameters.Add(new SqlParameter("@d", SqlDbType.Date) { Value = new DateTime(2025, 1, 5) });
+            run.ExecuteScalar();
+        }
+
+        var plan = Plan("QuoteCached", "@d = '2025-03-01'");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(plan.GetProperty("plan_from_cache").GetBoolean(), Is.True);
+            Assert.That(CompiledValues(plan.GetProperty("statements")[0])["@d"], Is.EqualTo("'2025-01-05'"));
+            Assert.That(plan.GetProperty("source").GetProperty("note").GetString(), Does.Contain("plan cache"));
+            Assert.That(plan.GetProperty("notes").EnumerateArray().Select(n => n.GetString()), Has.Some.StartsWith("plan_from_cache"));
+        });
+    }
+
+    [Test]
+    public void Procedure_CompiledAfresh_SaysNothingOfTheCache() =>
+        Assert.That(Plan("QuoteTotals", "@d = '2025-03-01'", schema: "dbo").TryGetProperty("plan_from_cache", out _), Is.False);
+
+    [Test]
+    public void Procedure_ThatNeedsAValueOfATypeNothingCanBeGiven_PointsToQuery()
+    {
+        var ex = Assert.Throws<ToolInputException>(() => Plan("QuoteWithStamp", "@id = 1"));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(ex!.Message, Does.Contain("@stamp").And.Contain("neither a value nor NULL"));
+            Assert.That(ex.Hint, Does.Contain("'query'"));
+        });
+    }
+
+    [Test]
     public void Procedure_InTwoSchemas_NeedsTheSchema()
     {
         var ex = Assert.Throws<ToolInputException>(() => Plan("QuoteTotals", "@d = '2025-03-01'"));
@@ -337,6 +403,40 @@ public class EstimatedPlanSchemaReaderTests
     }
 
     [Test]
+    public void Query_NamingADatabaseThatDoesNotExist_FailsAsTheCompilationSaysIt()
+    {
+        var ex = Assert.Throws<ToolInputException>(() => Query("SELECT COUNT(*) FROM NoSuchDatabaseHere.dbo.Quote"));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(ex!.Message, Does.StartWith("SQL Server could not compile the query"));
+            Assert.That(ex.Message, Does.Not.Contain("all_objects"));
+        });
+    }
+
+    [Test]
+    public void Query_AskedForAStatementPastTheLast_StillNamesTheStatisticsItsCompilationMade()
+    {
+        using (var conn = new SqlConnection(_db.ConnectionString))
+        {
+            conn.Open();
+            Execute(conn, """
+                CREATE TABLE dbo.Fresher (FresherId INT IDENTITY CONSTRAINT PK_Fresher PRIMARY KEY, Val INT NOT NULL);
+                INSERT INTO dbo.Fresher (Val) SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+                """);
+        }
+
+        var ex = Assert.Throws<ToolInputException>(() =>
+            Owner.GetEstimatedPlan(null, null, null, "SELECT COUNT(*) FROM dbo.Fresher WHERE Val > 4000", 2, 40));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(ex!.Message, Does.StartWith("'statement' is 2"));
+            Assert.That(ex.Hint, Does.Contain("[dbo].[Fresher].[_WA_Sys_"));
+        });
+    }
+
+    [Test]
     public void Query_ThatMakesSqlServerCreateAStatistic_NamesIt()
     {
         using (var conn = new SqlConnection(_db.ConnectionString))
@@ -382,6 +482,56 @@ public class EstimatedPlanSchemaReaderTests
         Owner.EndShowplan(conn);
 
         Assert.That(Scalar(conn, "SELECT 1;"), Is.EqualTo(1));
+    }
+
+    /// <remarks>
+    /// The pool resets a connection it hands out again, so only the connection the reader used, looked at before
+    /// that, shows what it left behind.
+    /// </remarks>
+    [Test]
+    public void CompileUnderShowplan_LeavesItsConnectionAsItFoundIt_AfterACompileAndAFailure()
+    {
+        using var conn = new SqlConnection(new SqlConnectionStringBuilder(_db.ConnectionString) { Pooling = false }.ConnectionString);
+        conn.Open();
+        var reader = Owner;
+
+        var plans = reader.CompileUnderShowplan(conn, () => NewCommand(conn, "SELECT COUNT(*) FROM dbo.Quote;"));
+        var afterCompile = new[] { Scalar(conn, "SELECT 1;"), Scalar(conn, "SELECT @@TRANCOUNT;") };
+        Assert.Throws<SqlException>(() => reader.CompileUnderShowplan(conn, () => NewCommand(conn, "SELECT NoSuchColumn FROM dbo.Quote;")));
+        var afterFailure = new[] { Scalar(conn, "SELECT 1;"), Scalar(conn, "SELECT @@TRANCOUNT;") };
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(plans, Has.Count.EqualTo(1));
+            Assert.That(afterCompile, Is.EqualTo(new object[] { 1, 0 }), "SELECT 1 runs, and no transaction is left open");
+            Assert.That(afterFailure, Is.EqualTo(new object[] { 1, 0 }));
+        });
+    }
+
+    /// <remarks>
+    /// SqlClient's connection resiliency would otherwise replace the killed session with a new one where SHOWPLAN is
+    /// off, and run the next command: measured on SQL Server 2025, SELECT 1 then came back as 1.
+    /// </remarks>
+    [Test]
+    public void SessionLostWhileShowplanIsOn_FailsTheNextCommandRatherThanRunningIt()
+    {
+        var resilient = new SqlConnectionStringBuilder(_db.ConnectionString)
+        {
+            Pooling = false, ConnectRetryCount = 1, ConnectRetryInterval = 1
+        }.ConnectionString;
+        using var conn = new SqlConnection(resilient);
+        conn.Open();
+        Owner.BeginShowplan(conn);
+
+        using (var admin = new SqlConnection(_db.ConnectionString))
+        {
+            admin.Open();
+            Execute(admin, $"KILL {conn.ServerProcessId};");
+        }
+        // SqlClient tries to recover a connection it finds broken when it is about to send on it.
+        Thread.Sleep(1000);
+
+        Assert.Throws<SqlException>(() => Scalar(conn, "SELECT 1;"));
     }
 
     [Test]
@@ -551,6 +701,13 @@ public class EstimatedPlanSchemaReaderTests
         using var conn = new SqlConnection(_db.ConnectionString);
         conn.Open();
         return (int)Scalar(conn, sql)!;
+    }
+
+    private static SqlCommand NewCommand(SqlConnection conn, string sql)
+    {
+        var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        return cmd;
     }
 
     private static object? Scalar(SqlConnection conn, string sql)

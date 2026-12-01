@@ -783,16 +783,21 @@ server version.
   density vector in `get_table_statistics`, and `DBCC TRACESTATUS(-1)`, for the global trace flags in
   `get_optimizer_settings` (and in `get_table_statistics` below compatibility level 130). No tool runs
   DML or executes a procedure: `get_estimated_plan` compiles a procedure, or one SELECT, under
-  `SET SHOWPLAN_XML ON`, which returns the plan and runs nothing. It turns the setting on and off on
-  its own connection, checks that it took effect before compiling anything and that it is off again
-  before the connection goes back to the pool, and clears the pool when it cannot tell.
+  `SET SHOWPLAN_XML ON`, which returns the plan and runs nothing (but for a deterministic CLR function
+  with constant arguments, which SQL Server evaluates while it compiles). It turns the setting on and
+  off on its own connection, checks that it took effect before compiling anything and that it is off
+  again before the connection goes back to the pool, and clears the pool when it cannot tell. It does
+  all of that inside a transaction that changes nothing and is rolled back: SQL Server will not recover
+  a session with an open transaction, so a connection that drops in between makes the call fail, where
+  SqlClient would otherwise reconnect on a new session, without SHOWPLAN, and run it.
 - Compiling is not quite free of effects. Like running the statement would, it creates the statistics
   a column lacks and updates stale ones before using them, and SQL Server does so even for a login that
   can only read (with `AUTO_UPDATE_STATISTICS_ASYNC` on, it queues the update instead). That changes
   what later compilations see, the very thing a plan investigation looks at, so each answer of
   `get_estimated_plan` says which of these the database allows and lists the statistics whose last
   update came after the compilation began. The plan itself is neither cached nor recorded by the
-  Query Store.
+  Query Store. A procedure that already has a plan in the plan cache is not compiled again: SQL Server
+  answers with that plan, compiled for the values of the run that cached it, and the answer says so.
 - `get_estimated_plan` takes free text in two parameters. `query` is sent as written, so the same
   parser must read it as a single SELECT, without `INTO`; it is refused for the same reaches as
   `where` (`OPENROWSET`, `OPENDATASOURCE`, `OPENQUERY`, names in four parts, the functions below,

@@ -606,6 +606,71 @@ public class ShowplanSummaryTests
         Assert.That(changed, Is.EqualTo(new[] { "[dbo].[T].[After]", "[dbo].[T].[During]" }));
     }
 
+    [Test]
+    public void CursorOperation_IsCostedFromItsPlan_AsItsStatementCarriesNoCost()
+    {
+        // ItemScan costs 0.125; with the 0.375 of the SELECT, the cursor's population is a quarter of the whole.
+        var statements = Summary($"""
+            <StmtCursor StatementText="DECLARE c CURSOR FOR SELECT Id FROM dbo.Item" StatementType="DECLARE CURSOR">
+              <CursorPlan CursorName="c" CursorActualType="Dynamic">
+                <Operation OperationType="PopulateQuery"><QueryPlan>{ItemScan}</QueryPlan></Operation>
+              </CursorPlan>
+            </StmtCursor>
+            {Scan("SELECT 1", 0.375)}
+            """).GetProperty("statements").EnumerateArray().ToList();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(statements[0].GetProperty("estimated_cost").GetDouble(), Is.EqualTo(0.125));
+            Assert.That(statements[0].GetProperty("cost_percent").GetDouble(), Is.EqualTo(25.0));
+            Assert.That(statements[1].GetProperty("cost_percent").GetDouble(), Is.EqualTo(75.0));
+        });
+    }
+
+    [TestCase("CREATE PROCEDURE dbo.P @a INT, @b AS DATE = '2026-01-01' WITH EXECUTE AS OWNER AS SELECT 1", "SELECT 1",
+        TestName = "FirstStatement_OfAProcedure_LeavesOutItsHeader")]
+    [TestCase("CREATE OR ALTER PROC dbo.P (@a INT) AS&#xa;IF EXISTS (SELECT 1)", "IF EXISTS (SELECT 1)",
+        TestName = "FirstStatement_OfAProcedureCreatedOrAltered_LeavesOutItsHeader")]
+    [TestCase("CREATE FUNCTION dbo.F (@a AS INT) RETURNS INT WITH EXECUTE AS CALLER AS BEGIN RETURN @a", "BEGIN RETURN @a",
+        TestName = "FirstStatement_OfAFunction_LeavesOutItsHeader")]
+    [TestCase("CREATE TABLE #t (a INT)", "CREATE TABLE #t (a INT)",
+        TestName = "Statement_ThatCreatesATable_IsKeptWhole")]
+    public void FirstStatementOfAModule_LeavesOutTheModulesHeader(string text, string expected) =>
+        Assert.That(Summary(Scan(text, 1)).GetProperty("statements")[0].GetProperty("statement_text").GetString(),
+            Is.EqualTo(expected));
+
+    [Test]
+    public void DispatcherOfACalledProcedure_StaysWithItsOwnStatement()
+    {
+        const string dispatcher = """
+            <Dispatcher><ParameterSensitivePredicate LowBoundary="100" HighBoundary="1000">
+              <Predicate><ScalarOperator ScalarString="[v]=[@v]" /></Predicate>
+            </ParameterSensitivePredicate></Dispatcher>
+            """;
+        var statements = Summary($"""
+            <StmtSimple StatementText="EXEC dbo.Inner @v" StatementType="EXECUTE PROC">
+              <StoredProc ProcName="dbo.Inner"><Statements>
+                <StmtSimple StatementText="SELECT Id FROM dbo.Item WHERE v = @v" StatementType="SELECT" StatementSubTreeCost="0.125">
+                  {dispatcher}<QueryPlan>{ItemScan}</QueryPlan>
+                </StmtSimple>
+              </Statements></StoredProc>
+            </StmtSimple>
+            """).GetProperty("statements").EnumerateArray().ToList();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(statements[0].TryGetProperty("parameter_sensitive_predicates", out _), Is.False, "the EXEC");
+            Assert.That(statements[1].TryGetProperty("parameter_sensitive_predicates", out _), Is.True, "the statement it calls");
+        });
+    }
+
+    [TestCase("true", true)]
+    [TestCase("false", false)]
+    public void FromPlanCache_ReadsWhatTheStatementsSay(string retrieved, bool expected) =>
+        Assert.That(ShowplanSummary.FromPlanCache([Showplan(
+                $"""<StmtSimple StatementText="SELECT 1" StatementType="SELECT" RetrievedFromCache="{retrieved}" />""")]),
+            Is.EqualTo(expected));
+
     [TestCase("<ShowPlanXML xmlns=\"http://schemas.microsoft.com/sqlserver/2004/07/showplan\" />", true)]
     [TestCase("<ShowPlanXML />", false)]
     [TestCase("1", false)]

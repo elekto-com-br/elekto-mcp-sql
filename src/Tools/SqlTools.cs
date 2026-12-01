@@ -572,9 +572,12 @@ public sealed class SqlTools
         "Compiles a stored procedure for the parameter values given, or one SELECT, under SET SHOWPLAN_XML ON, and " +
         "summarizes the plan SQL Server would use now, as get_query_plan_summary does for a Query Store plan: per " +
         "statement the estimated rows, cost and share of the whole, parallelism, the compiled parameter values, the " +
-        "statistics used, warnings, missing indexes and the costliest operators. Nothing runs, and the plan is neither " +
+        "statistics used, warnings, missing indexes and the costliest operators. Nothing runs (but for a deterministic " +
+        "CLR function with constant arguments, which SQL Server evaluates while compiling), and the plan is neither " +
         "cached nor recorded by the Query Store; but compiling creates missing statistics and updates stale ones, as " +
         "running would (with AUTO_UPDATE_STATISTICS_ASYNC the update is queued), and the answer names any it changed. " +
+        "When the procedure already has a plan in the plan cache, SQL Server returns that plan, compiled for the values " +
+        "of the run that cached it, and the answer says so (plan_from_cache). " +
         "Use it to see the plan a procedure gets for given values, or how a rewrite or a hint changes a statement; for " +
         "the plans that actually ran use get_query_store_history and get_query_plan_summary. A procedure that fills a " +
         "temporary table with SELECT ... INTO and then reads it cannot be compiled without running: pass its " +
@@ -595,7 +598,8 @@ public sealed class SqlTools
                      "numbers, 0x binary, NULL, DEFAULT); each is converted to its parameter's declared type and sent " +
                      "as a typed parameter, never as SQL, and a value the conversion would change is refused. A " +
                      "parameter left out takes its default (one without a default is an error), an OUTPUT one left " +
-                     "out goes as NULL, and a table-valued one cannot be given and compiles empty.")]
+                     "out goes as NULL where its type can carry NULL, and a table-valued one cannot be given and " +
+                     "compiles empty.")]
         string parameters = "",
         [Description("One SELECT to compile instead of a procedure, with literal values where a procedure would " +
                      "have parameters (a variable has no value here). CTEs, UNION, subqueries and query hints " +

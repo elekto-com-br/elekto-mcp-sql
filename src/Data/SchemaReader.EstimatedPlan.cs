@@ -20,6 +20,22 @@ namespace Elekto.Mcp.Sql.Data;
 /// it: on SQL Server 2019 and 2025 a DELETE and a CREATE TABLE sent that way changed nothing, and the plan
 /// was neither cached nor recorded by the Query Store. The SET must be a batch of its own (error 1067
 /// otherwise), so turning it on, compiling and turning it off are separate round trips on one connection.
+/// The only code compiling runs is that of a deterministic CLR function or method with constant arguments, which
+/// SQL Server folds into a constant while it optimizes.
+/// </para>
+/// <para>
+/// Those round trips are made inside a transaction, which changes nothing and is rolled back. It is there
+/// because SqlClient's connection resiliency (ConnectRetryCount, 1 by default) replaces a session that dropped
+/// with a recovered one, and the recovered session does not have SHOWPLAN on: measured on SQL Server 2025, a
+/// session killed after SET SHOWPLAN_XML ON came back running SELECT 1 rather than compiling it. SQL Server
+/// will not recover a session with an open transaction, so a drop between the check below and the call makes
+/// the call fail instead of running it. The statistics compiling creates or updates are kept: SQL Server makes
+/// them in transactions of their own.
+/// </para>
+/// <para>
+/// A procedure that already ran may have a plan in the plan cache. Asked for it under SHOWPLAN, SQL Server
+/// returns that plan (RetrievedFromCache) instead of compiling one, so it was compiled for the values of the
+/// run that cached it. It is the plan a run would reuse now, and the answer says so.
 /// </para>
 /// <para>
 /// A procedure is compiled through an RPC with typed parameters, which returns the plan of every statement
@@ -76,6 +92,12 @@ public sealed partial class SchemaReader
         "A statement with called_procedure belongs to a procedure the one compiled calls. SQL Server compiled it "
         + "without the values it would be passed, so its estimates do not follow them; compile that procedure with "
         + "its own values for those.";
+
+    private const string PlanFromCacheNote =
+        "plan_from_cache: SQL Server compiled nothing and returned the plan already in its plan cache. That plan was "
+        + "compiled for the values of the run that cached it, which each statement's compiled_value shows, not for "
+        + "those given here; it is the plan a run reuses now, whatever its values, until SQL Server recompiles it "
+        + "(after sp_recompile, a statistics update or a restart, for instance).";
 
     private const string StatisticsChangedNote =
         "statistics_changed_by_compile names the statistics the plans used whose last update came after this "
@@ -244,32 +266,44 @@ public sealed partial class SchemaReader
                 + "'query' instead.",
                 null);
 
-        source["note"] = CompileNote(settings);
-        return EstimatedPlanAnswer(source, plans, settings, statement, maxOperators);
+        var fromCache = ShowplanSummary.FromPlanCache(plans);
+        source["note"] = CompileNote(settings, fromCache);
+        return EstimatedPlanAnswer(source, plans, settings, fromCache, statement, maxOperators);
     }
 
     private static string EstimatedPlanAnswer(
-        Dictionary<string, object?> source, List<string> plans, CompileSettings settings, int statement, int maxOperators)
+        Dictionary<string, object?> source, List<string> plans, CompileSettings settings, bool fromCache, int statement,
+        int maxOperators)
     {
-        var summary = ShowplanSummary.Summarize(plans, maxOperators, statement);
         var changed = ShowplanSummary.StatisticsUpdatedSince(plans, settings.Started);
-
-        var result = new Dictionary<string, object?>
+        Dictionary<string, object?> summary;
+        try
         {
-            ["source"] = source,
-            ["plan_xml_length"] = plans.Sum(p => p.Length),
-            ["statistics_options"] = new Dictionary<string, object?>
-            {
-                ["auto_create"] = settings.AutoCreate,
-                ["auto_update"] = settings.AutoUpdate,
-                ["auto_update_async"] = settings.AutoUpdateAsync
-            }
+            summary = ShowplanSummary.Summarize(plans, maxOperators, statement);
+        }
+        catch (ToolInputException ex) when (changed.Count > 0)
+        {
+            // A 'statement' past the last one is only known once the plans are in, and the compilation that made them
+            // may already have changed statistics, which every answer names.
+            throw new ToolInputException(ex.Message,
+                $"{ex.Hint} The compilation still changed statistics: {string.Join(", ", changed)}.", ex.Example);
+        }
+
+        var result = new Dictionary<string, object?> { ["source"] = source };
+        if (fromCache) result["plan_from_cache"] = true;
+        result["plan_xml_length"] = plans.Sum(p => p.Length);
+        result["statistics_options"] = new Dictionary<string, object?>
+        {
+            ["auto_create"] = settings.AutoCreate,
+            ["auto_update"] = settings.AutoUpdate,
+            ["auto_update_async"] = settings.AutoUpdateAsync
         };
         if (changed.Count > 0) result["statistics_changed_by_compile"] = changed;
         foreach (var (key, value) in summary) result[key] = value;
 
         var shown = summary["statements"] as List<Dictionary<string, object?>> ?? [];
         var notes = new List<string>();
+        if (fromCache) notes.Add(PlanFromCacheNote);
         if (summary["statements_truncated"] is true)
             notes.Add($"The plan holds {summary["statement_count"]} statements: 'statements' shows the "
                       + $"{ShowplanSummary.MaxStatements} costliest, in the order they run, and 'statement_index' lists every "
@@ -283,7 +317,7 @@ public sealed partial class SchemaReader
     }
 
     /// <summary>What the answer says about how the plan was made, and what compiling may have done to statistics.</summary>
-    private static string CompileNote(CompileSettings settings)
+    private static string CompileNote(CompileSettings settings, bool fromCache)
     {
         const string Create = "a column the statements filter or join on gets a statistic if it has none";
         const string Async = "with AUTO_UPDATE_STATISTICS_ASYNC on, a stale statistic is used as it is and its update "
@@ -303,8 +337,14 @@ public sealed partial class SchemaReader
             (true, true, true) => $"Compiling can still change statistics, as running would: {Create}, at once, and {Async}."
         };
 
-        return "Compiled under SET SHOWPLAN_XML ON: nothing ran, and the plan was neither cached nor recorded by "
-               + "the Query Store. " + statistics;
+        // A deterministic CLR function with constant arguments is the only code SQL Server runs while it compiles,
+        // folding the call into a constant.
+        return fromCache
+            ? "Asked for under SET SHOWPLAN_XML ON: nothing ran, and SQL Server answered with the plan in its plan cache "
+              + "rather than compiling one (see plan_from_cache). " + statistics
+            : "Compiled under SET SHOWPLAN_XML ON: nothing ran (but for a deterministic CLR function with constant "
+              + "arguments, which SQL Server evaluates while it compiles), and the plan was neither cached nor recorded by "
+              + "the Query Store. " + statistics;
     }
 
     /// <summary>Whether the login may compile plans here, and what refuses it when it may not.</summary>
@@ -466,8 +506,8 @@ public sealed partial class SchemaReader
     /// Matches the values of 'parameters' to the procedure's parameters, as an EXEC would, and converts each to
     /// its parameter's type. A parameter the list leaves out, or gives DEFAULT, is left out of the call, so the
     /// procedure's default applies (and SQL Server refuses the call, error 201, when there is none); an OUTPUT one
-    /// left out is passed as NULL, which is what the variable a caller hands it usually holds; a table-valued one
-    /// cannot be given a value, and compiles empty.
+    /// left out is passed as NULL where its type can carry one, which is what the variable a caller hands it usually
+    /// holds; a table-valued one cannot be given a value, and compiles empty.
     /// </summary>
     private List<PassedParameter> PassArguments(
         SqlConnection conn, EstimatedProcedure target, List<DeclaredParameter> declared, IReadOnlyList<ProcedureArgument> arguments)
@@ -544,12 +584,12 @@ public sealed partial class SchemaReader
                 var comparison = CompareAs(parameter.BaseType, parameter.Declaration, parameter.Scale, collation: null)!;
                 var text = argument!.Text!;
                 var typed = ConvertValue(conn, text, comparison, ConversionUse.Parameter(parameter.Name));
-                // Text and binary go as written, which the conversion showed SQL Server keeps whole; the rest as SQL
-                // Server read them.
+                // Text and binary go as written, which the conversion showed SQL Server keeps whole (it echoes at most
+                // 8,000 bytes of a (max) value); the rest as SQL Server read them.
                 var (value, shown) = comparison.Family switch
                 {
                     KeyFamily.Text => ((object)text, text),
-                    KeyFamily.Binary => (Convert.FromHexString(text[2..]), text),
+                    KeyFamily.Binary => BinaryValue(text),
                     _ => (typed!, FormatHistogramKey(typed, parameter.BaseType) ?? text)
                 };
                 return new PassedParameter(parameter, "value",
@@ -561,9 +601,26 @@ public sealed partial class SchemaReader
                     + (argument!.Kind == ProcedureArgumentKind.Null ? "NULL to." : "a value to."),
                     parameter.TakesNull
                         ? "Pass it NULL, or leave it out so that its default applies."
-                        : "Leave it out, so that its default applies.",
+                        : "Leave it out, so that its default applies. " + NoValueOfItsTypeHint,
                     null);
         }
+    }
+
+    /// <summary>For a parameter of a type get_estimated_plan can pass neither a value nor NULL to.</summary>
+    private const string NoValueOfItsTypeHint =
+        "If it has no default, get_estimated_plan cannot compile the procedure; compile the statements that matter one "
+        + "at a time in 'query' instead, with their parameters written as literal values.";
+
+    /// <summary>
+    /// The bytes of a 0x hexadecimal that SQL Server read with style 1, which ignores what follows the digits, such as
+    /// trailing spaces ('0xAB01 '), and those bytes written back as 0x hexadecimal.
+    /// </summary>
+    private static (object Value, string Shown) BinaryValue(string text)
+    {
+        var digits = text.AsSpan(2);
+        var end = digits.IndexOfAnyExcept("0123456789ABCDEFabcdef");
+        var bytes = Convert.FromHexString(end < 0 ? digits : digits[..end]);
+        return (bytes, "0x" + Convert.ToHexString(bytes));
     }
 
     /// <summary>The parameter a name stands for: the one of that exact name, or else the only one that differs from it in case alone.</summary>
@@ -579,9 +636,12 @@ public sealed partial class SchemaReader
     private static string Signature(List<DeclaredParameter> declared) =>
         string.Join(", ", declared.Select(p => p.Signature));
 
-    /// <summary>A 'parameters' list for these parameters, with a value of the right form for each.</summary>
+    /// <summary>
+    /// A 'parameters' list for these parameters, with a value of the right form for each; a parameter that can take
+    /// neither a value nor NULL, as a table-valued one, is left out.
+    /// </summary>
     private static string ExampleArguments(List<DeclaredParameter> declared) =>
-        string.Join(", ", declared.Where(p => !p.IsTable).Select(p => $"{p.Name} = {SampleLiteral(p)}"));
+        string.Join(", ", declared.Where(p => p.TakesNull).Select(p => $"{p.Name} = {SampleLiteral(p)}"));
 
     private static string SampleLiteral(DeclaredParameter parameter) =>
         !parameter.TakesValue ? "NULL"
@@ -656,14 +716,11 @@ public sealed partial class SchemaReader
     /// Turns SHOWPLAN on, proves it is on, and returns the plans <paramref name="command"/> compiles to; turns it
     /// off again whatever happens.
     /// </summary>
-    private List<string> CompileUnderShowplan(SqlConnection conn, Func<SqlCommand> command)
+    internal List<string> CompileUnderShowplan(SqlConnection conn, Func<SqlCommand> command)
     {
         try
         {
-            using (var on = CreateCommand(conn, "SET SHOWPLAN_XML ON;"))
-                on.ExecuteNonQuery();
-            RequireShowplanOn(conn);
-
+            BeginShowplan(conn);
             using var cmd = command();
             return ReadPlans(cmd);
         }
@@ -671,6 +728,20 @@ public sealed partial class SchemaReader
         {
             EndShowplan(conn);
         }
+    }
+
+    /// <summary>
+    /// Opens a transaction, turns SHOWPLAN on and proves it is on. The transaction changes nothing: SQL Server will
+    /// not recover a session that has one, so if the session drops before the call is sent, SqlClient fails the call
+    /// rather than send it on a recovered session where SHOWPLAN is off, which would run it.
+    /// </summary>
+    internal void BeginShowplan(SqlConnection conn)
+    {
+        using (var begin = CreateCommand(conn, "BEGIN TRANSACTION;"))
+            begin.ExecuteNonQuery();
+        using (var on = CreateCommand(conn, "SET SHOWPLAN_XML ON;"))
+            on.ExecuteNonQuery();
+        RequireShowplanOn(conn);
     }
 
     /// <summary>
@@ -689,8 +760,9 @@ public sealed partial class SchemaReader
     }
 
     /// <summary>
-    /// Turns SHOWPLAN off and checks that a SELECT runs again. When either fails, the connection is cleared from
-    /// the pool, so that it cannot serve another call with SHOWPLAN still on.
+    /// Turns SHOWPLAN off, rolls back the transaction <see cref="BeginShowplan"/> opened, and checks that a SELECT runs
+    /// again. When any of it fails, the connection is cleared from the pool, so that it cannot serve another call with
+    /// SHOWPLAN still on.
     /// </summary>
     internal void EndShowplan(SqlConnection conn)
     {
@@ -698,7 +770,8 @@ public sealed partial class SchemaReader
         {
             using (var off = CreateCommand(conn, "SET SHOWPLAN_XML OFF;"))
                 off.ExecuteNonQuery();
-            using var check = CreateCommand(conn, "SELECT 1;");
+            // Under SHOWPLAN this batch would come back as two plans, the first of them read here as the scalar.
+            using var check = CreateCommand(conn, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION; SELECT 1;");
             if (check.ExecuteScalar() is 1) return;
         }
         catch (Exception ex) when (ex is SqlException or InvalidOperationException)
@@ -732,7 +805,15 @@ public sealed partial class SchemaReader
         SqlException ex, EstimatedProcedure? target, List<DeclaredParameter>? declared)
     {
         var hint = SqlErrorHint.For(ex);
-        if (hint == SqlErrorHint.Timeout || hint == SqlErrorHint.Connection || hint == SqlErrorHint.Login)
+        if (hint == SqlErrorHint.Timeout)
+            return new ToolInputException(
+                SqlErrorHint.Describe(ex),
+                "Compiling took longer than this connection's command timeout (default_timeout_seconds, which "
+                + "list_databases shows). A long procedure can take that long, and so can the statistics compiling "
+                + "creates or updates on a large table. Compile the statements that matter one at a time in 'query', or "
+                + "ask the user to raise default_timeout_seconds in the configuration.",
+                null);
+        if (hint == SqlErrorHint.Connection || hint == SqlErrorHint.Login)
             return new ToolInputException(SqlErrorHint.Describe(ex), hint, null);
 
         var errors = ex.Errors.Cast<SqlError>().ToList();
@@ -742,6 +823,14 @@ public sealed partial class SchemaReader
         if (target is not null && declared is not null && errors.FirstOrDefault(e => e.Number == 201) is { } missing)
         {
             var parameter = QuotedParameter.Match(missing.Message) is { Success: true } m ? m.Groups[1].Value : null;
+            if (declared.FirstOrDefault(p => string.Equals(p.Name, parameter, StringComparison.OrdinalIgnoreCase)) is
+                { TakesNull: false, IsTable: false } untyped)
+                return new ToolInputException(
+                    $"{target.Quoted} expects a value for {parameter}, which it declares without a default, and "
+                    + $"get_estimated_plan can pass neither a value nor NULL of its type, {untyped.Shown}.",
+                    "Compile the statements that matter one at a time in 'query' instead, with their parameters written "
+                    + "as literal values.",
+                    null);
             return new ToolInputException(
                 parameter is null
                     ? $"{target.Quoted} expects a value for a parameter that has no default. {missing.Message}"

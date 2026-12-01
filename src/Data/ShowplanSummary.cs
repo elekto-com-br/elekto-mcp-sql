@@ -6,6 +6,7 @@ using System.Globalization;
 using System.Text;
 using System.Xml;
 using System.Xml.Linq;
+using ScriptDom = Microsoft.SqlServer.TransactSql.ScriptDom;
 
 namespace Elekto.Mcp.Sql.Data;
 
@@ -57,8 +58,16 @@ internal static class ShowplanSummary
     /// <summary>A statement as the plan holds it: the statement, its plan, and the cursor operation it is, if any.</summary>
     private sealed record PlannedStatement(XElement Statement, XElement? Plan, XElement? CursorOperation)
     {
-        public double Cost { get; } = Number(Statement, "StatementSubTreeCost", 6) ?? 0;
+        public double Cost { get; } = EstimatedCost(Statement, Plan, 6) ?? 0;
     }
+
+    /// <summary>
+    /// A statement's estimated cost: the one it carries or, for a cursor operation, whose statement carries none, the
+    /// cost of its plan's root operator.
+    /// </summary>
+    private static double? EstimatedCost(XElement statement, XElement? plan, int digits) =>
+        Number(statement, "StatementSubTreeCost", digits)
+        ?? (plan?.Element(Ns + "RelOp") is { } root ? Number(root, "EstimatedTotalSubtreeCost", digits) : null);
 
     /// <summary>Children of a RelOp that describe it rather than being the operator's own element.</summary>
     private static readonly HashSet<string> NonDetailElements =
@@ -130,7 +139,7 @@ internal static class ShowplanSummary
             {
                 i + 1,
                 (string?)s.Statement.Attribute("StatementType"),
-                Number(s.Statement, "StatementSubTreeCost", 4),
+                EstimatedCost(s.Statement, s.Plan, 4),
                 Share(s),
                 Truncate(Whitespace.Replace(StatementText(s.Statement) ?? "", " "), IndexTextLength)
             }).ToList();
@@ -206,10 +215,61 @@ internal static class ShowplanSummary
 
     /// <summary>
     /// The statement's text without what SQL Server keeps around it: the ';' that ended the statement before it
-    /// starts the text of every statement of a procedure but the first, and the spaces and line breaks.
+    /// starts the text of every statement of a procedure but the first, the CREATE PROCEDURE ... AS that starts the
+    /// text of the first, and the spaces and line breaks.
     /// </summary>
     private static string? StatementText(XElement statement) =>
-        ((string?)statement.Attribute("StatementText"))?.Trim().TrimStart(';').Trim();
+        (string?)statement.Attribute("StatementText") is { } text ? WithoutModuleHeader(text.Trim().TrimStart(';').Trim()) : null;
+
+    /// <summary>
+    /// The text without the header SQL Server writes before the first statement of a procedure, function or trigger
+    /// (CREATE PROCEDURE p @a int AS SELECT ... reads as SELECT ...), or the text itself when it has none. The body
+    /// starts after the first AS outside parentheses that neither gives a parameter its type (@a AS int) nor belongs
+    /// to an EXECUTE AS clause.
+    /// </summary>
+    private static string WithoutModuleHeader(string text)
+    {
+        if (!text.StartsWith("CREATE", StringComparison.OrdinalIgnoreCase)
+            && !text.StartsWith("ALTER", StringComparison.OrdinalIgnoreCase)) return text;
+
+        var tokens = new ScriptDom.TSql170Parser(initialQuotedIdentifiers: true)
+            .GetTokenStream(new StringReader(text), out _)
+            .Where(t => t.TokenType is not (ScriptDom.TSqlTokenType.WhiteSpace or ScriptDom.TSqlTokenType.SingleLineComment
+                or ScriptDom.TSqlTokenType.MultilineComment))
+            .ToList();
+        var kind = tokens.Skip(1).SkipWhile(t => t.TokenType is ScriptDom.TSqlTokenType.Or or ScriptDom.TSqlTokenType.Alter)
+            .FirstOrDefault();
+        if (kind?.TokenType is not (ScriptDom.TSqlTokenType.Proc or ScriptDom.TSqlTokenType.Procedure
+                or ScriptDom.TSqlTokenType.Function or ScriptDom.TSqlTokenType.Trigger)) return text;
+
+        var depth = 0;
+        for (var i = 1; i < tokens.Count - 1; i++)
+        {
+            switch (tokens[i].TokenType)
+            {
+                case ScriptDom.TSqlTokenType.LeftParenthesis:
+                    depth++;
+                    break;
+                case ScriptDom.TSqlTokenType.RightParenthesis:
+                    depth--;
+                    break;
+                case ScriptDom.TSqlTokenType.As when depth == 0 && tokens[i - 1].TokenType is not
+                    (ScriptDom.TSqlTokenType.Variable or ScriptDom.TSqlTokenType.Execute or ScriptDom.TSqlTokenType.Exec):
+                    return text[tokens[i + 1].Offset..].Trim();
+            }
+        }
+
+        return text;
+    }
+
+    /// <summary>
+    /// Whether SQL Server answered from its plan cache rather than compiling: a statement of the plans says
+    /// RetrievedFromCache, as when a procedure that already ran is asked for under SET SHOWPLAN_XML ON.
+    /// </summary>
+    public static bool FromPlanCache(IReadOnlyList<string> planXmls) =>
+        planXmls.Any(xml => Load(xml).Descendants()
+            .Any(e => (e.Name == Ns + "StmtSimple" || e.Name == Ns + "StmtCond" || e.Name == Ns + "StmtCursor")
+                      && (string?)e.Attribute("RetrievedFromCache") is "true" or "1"));
 
     private static Dictionary<string, object?> Statement(
         PlannedStatement planned, int number, double? costPercent, int maxOperators)
@@ -226,7 +286,7 @@ internal static class ShowplanSummary
             ["cursor_operation"] = (string?)cursorOperation?.Attribute("OperationType"),
             ["cursor_type"] = (string?)cursorOperation?.Parent?.Attribute("CursorActualType"),
             ["estimated_rows"] = Number(statement, "StatementEstRows"),
-            ["estimated_cost"] = Number(statement, "StatementSubTreeCost", 4),
+            ["estimated_cost"] = EstimatedCost(statement, plan, 4),
             ["cost_percent"] = costPercent,
             ["optimization_level"] = (string?)statement.Attribute("StatementOptmLevel"),
             ["early_abort_reason"] = (string?)statement.Attribute("StatementOptmEarlyAbortReason"),
@@ -235,7 +295,11 @@ internal static class ShowplanSummary
             ["query_plan_hash"] = (string?)statement.Attribute("QueryPlanHash")
         };
 
-        var dispatcher = statement.Name == Ns + "StmtSimple" ? statement.Descendants(Ns + "Dispatcher").FirstOrDefault() : null;
+        // The statement's own dispatcher, not one of a procedure it calls, whose statements nest inside an EXEC.
+        var procedure = statement.Ancestors(Ns + "StoredProc").FirstOrDefault();
+        var dispatcher = statement.Name == Ns + "StmtSimple"
+            ? statement.Descendants(Ns + "Dispatcher").FirstOrDefault(d => d.Ancestors(Ns + "StoredProc").FirstOrDefault() == procedure)
+            : null;
         if (dispatcher is not null) result["parameter_sensitive_predicates"] = Dispatcher(dispatcher);
 
         result["has_plan"] = plan is not null;

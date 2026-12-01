@@ -726,8 +726,10 @@ public sealed partial class SchemaReader
     /// <param name="CannotHold">The sentence that says a text or binary value cannot be held as written.</param>
     /// <param name="Collation">The collation that decides which characters text keeps.</param>
     /// <param name="Instead">What passing the converted value instead would do.</param>
+    /// <param name="ShownAs">Where the caller sees values written the way the type reads them, or null where nowhere.</param>
     private sealed record ConversionUse(
-        string Value, string Subject, string Consequence, string CannotHold, string Collation, string Instead)
+        string Value, string Subject, string Consequence, string CannotHold, string Collation, string Instead,
+        string? ShownAs)
     {
         public static ConversionUse Histogram(string? column) => new(
             "'value'",
@@ -735,7 +737,8 @@ public sealed partial class SchemaReader
             "the histogram would be searched for another value",
             "No row can hold it as written",
             "the column's collation",
-            "look up what it holds instead");
+            "look up what it holds instead",
+            "the histogram shows its keys");
 
         public static ConversionUse Parameter(string name) => new(
             $"The value of {name}",
@@ -743,7 +746,8 @@ public sealed partial class SchemaReader
             "the plan would be compiled for another value",
             "The parameter cannot hold it as written",
             "the database's collation",
-            "compile for what it holds instead");
+            "compile for what it holds instead",
+            null);
     }
 
     /// <summary>
@@ -761,7 +765,7 @@ public sealed partial class SchemaReader
         if (string.IsNullOrWhiteSpace(value) && comparison.Family != KeyFamily.Text)
             throw new ToolInputException(
                 $"{use.Value} is blank, and {comparison.Declaration}, the type of {where}, has no blank value.",
-                ConversionHint(comparison),
+                ConversionHint(comparison, use),
                 null);
 
         // DATEFORMAT ymd keeps an ISO date such as 2026-11-27 from being read as year-day-month under
@@ -786,7 +790,7 @@ public sealed partial class SchemaReader
         if (typed is null)
             throw new ToolInputException(
                 $"'{value}' cannot be converted to {comparison.Declaration}, the type of {where}.",
-                ConversionHint(comparison),
+                ConversionHint(comparison, use),
                 null);
 
         if (unchanged && KeepsValue(comparison, value)) return typed;
@@ -820,10 +824,11 @@ public sealed partial class SchemaReader
         };
     }
 
-    private static string ConversionHint(KeyComparison comparison) => comparison.Family switch
+    private static string ConversionHint(KeyComparison comparison, ConversionUse use) => comparison.Family switch
     {
         KeyFamily.Binary =>
-            "Write binary values in hexadecimal with the 0x prefix, the way the histogram shows its keys, such as '0xAB01'.",
+            "Write binary values in hexadecimal with the 0x prefix"
+            + (use.ShownAs is null ? "" : $", the way {use.ShownAs}") + ", such as '0xAB01'.",
         KeyFamily.Temporal =>
             "Write dates and times in ISO 8601, such as '2026-11-27' or '2026-11-27T14:30:00'.",
         KeyFamily.ExactNumber or KeyFamily.ApproximateNumber =>
@@ -832,7 +837,7 @@ public sealed partial class SchemaReader
         KeyFamily.Guid =>
             "Write a uniqueidentifier as 32 hexadecimal digits in groups of 8-4-4-4-12, such as "
             + "'6F9619FF-8B86-D011-B42D-00C04FC964FF'.",
-        _ => "Write the value the way the histogram shows its keys."
+        _ => use.ShownAs is null ? $"Write a value {comparison.Declaration} can hold." : $"Write the value the way {use.ShownAs}."
     };
 
     private static string ChangeHint(KeyComparison comparison, string converted, ConversionUse use) => comparison.Family switch

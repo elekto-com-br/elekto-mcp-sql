@@ -435,7 +435,8 @@ internal static class ClauseValidator
                 throw new ToolInputException(
                     $"'parameters' marks {label} as OUTPUT.",
                     "Leave an OUTPUT parameter out, or give it a literal value: get_estimated_plan passes an OUTPUT "
-                    + "parameter it is not given as NULL, which is what the variable a caller hands it usually holds.",
+                    + "parameter it is not given as NULL, where its type can carry one, which is what the variable a "
+                    + "caller hands it usually holds.",
                     new { parameters = ArgumentsExample });
             arguments.Add(Argument(parameter.ParameterValue, name, label));
         }
@@ -452,7 +453,7 @@ internal static class ClauseValidator
         IntegerLiteral or NumericLiteral or RealLiteral or MoneyLiteral or BinaryLiteral =>
             new ProcedureArgument(name, ProcedureArgumentKind.Value, Number((Literal)value)),
         UnaryExpression { UnaryExpressionType: UnaryExpressionType.Negative, Expression: IntegerLiteral or NumericLiteral or RealLiteral or MoneyLiteral } negative =>
-            new ProcedureArgument(name, ProcedureArgumentKind.Value, "-" + Number((Literal)negative.Expression)),
+            new ProcedureArgument(name, ProcedureArgumentKind.Value, Negated(Number((Literal)negative.Expression))),
         IdentifierLiteral word => throw new ToolInputException(
             $"'parameters' gives {label} the bare word {word.Value}.",
             "Put text and dates in quotes, as in @code = 'PETR4'.",
@@ -469,16 +470,22 @@ internal static class ClauseValidator
 
     /// <summary>
     /// A number literal as written, but a money literal without its currency symbol ($12.50 is 12.50), which
-    /// the parameter's type need not accept.
+    /// the parameter's type need not accept. A sign written after the symbol is the literal's own: SQL Server
+    /// reads $-12.50, and $ -12.50, as -12.50.
     /// </summary>
     private static string Number(Literal literal)
     {
         if (literal is not MoneyLiteral) return literal.Value;
 
         var start = 0;
-        while (start < literal.Value.Length && !char.IsAsciiDigit(literal.Value[start]) && literal.Value[start] != '.') start++;
-        return literal.Value[start..];
+        while (start < literal.Value.Length && !char.IsAsciiDigit(literal.Value[start])
+               && literal.Value[start] is not ('.' or '-' or '+')) start++;
+        var number = string.Concat(literal.Value[start..].Where(c => !char.IsWhiteSpace(c)));
+        return number.StartsWith('+') ? number[1..] : number;
     }
+
+    /// <summary>The number with its sign turned, as a minus written before a literal turns it: -$-3 is 3.</summary>
+    private static string Negated(string number) => number.StartsWith('-') ? number[1..] : "-" + number;
 
     private static void CheckSingleSelect(string sql)
     {
@@ -642,7 +649,10 @@ internal static class ClauseValidator
                     $"'{parameter}' uses NEXT VALUE FOR, which advances a sequence.",
                     $"{text.Tool} only reads. The last value a sequence handed out is current_value in "
                     + "sys.sequences, which query_table can read.",
-                    new { table = "sequences", schema = "sys", columns = "name, current_value" });
+                    // query_table's own arguments read it; any other tool gets an example of its own parameter.
+                    text.Tool == Where.Tool
+                        ? new { table = "sequences", schema = "sys", columns = "name, current_value" }
+                        : (object)example);
             case Identifier function:
                 throw new ToolInputException(
                     $"'{parameter}' calls sys.{function.Value.ToLowerInvariant()}, which {RefusedFunctions[function.Value]}.",
