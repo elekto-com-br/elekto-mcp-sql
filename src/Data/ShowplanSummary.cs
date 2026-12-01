@@ -306,10 +306,11 @@ internal static class ShowplanSummary
         if (plan is null) return Compact(result);
 
         // A temporary table is [tempdb].[dbo].[#name] and a table variable [@name]; what they held when the plan
-        // was compiled decided its estimates.
+        // was compiled decided its estimates. A global temporary table (##name) is left out: other sessions fill it,
+        // so it can hold rows whatever compiled the plan.
         result["temporary_tables"] = plan.Descendants(Ns + "Object")
             .Select(o => ((string?)o.Attribute("Table"))?.Trim('[', ']'))
-            .Where(t => t is ['#' or '@', ..])
+            .Where(t => t is ['@', ..] or (['#', ..] and not ['#', '#', ..]))
             .Distinct()
             .ToList();
 

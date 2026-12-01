@@ -520,7 +520,8 @@ public class ShowplanSummaryTests
     [Test]
     public void TemporaryTablesAndTableVariables_AreNamed_AndOtherTablesAreNot()
     {
-        var statements = Summary(Scan("SELECT * FROM #t", 1, "[#t]") + Scan("SELECT * FROM @t", 1, "[@t]") + Scan("SELECT 1", 1))
+        var statements = Summary(Scan("SELECT * FROM #t", 1, "[#t]") + Scan("SELECT * FROM @t", 1, "[@t]") + Scan("SELECT 1", 1)
+                                 + Scan("SELECT * FROM ##t", 1, "[##t]"))
             .GetProperty("statements").EnumerateArray().ToList();
 
         Assert.Multiple(() =>
@@ -528,6 +529,7 @@ public class ShowplanSummaryTests
             Assert.That(statements[0].GetProperty("temporary_tables").EnumerateArray().Select(t => t.GetString()), Is.EqualTo(new[] { "#t" }));
             Assert.That(statements[1].GetProperty("temporary_tables").EnumerateArray().Select(t => t.GetString()), Is.EqualTo(new[] { "@t" }));
             Assert.That(statements[2].TryGetProperty("temporary_tables", out _), Is.False);
+            Assert.That(statements[3].TryGetProperty("temporary_tables", out _), Is.False, "a global temporary table other sessions fill");
         });
     }
 

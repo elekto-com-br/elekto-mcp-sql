@@ -372,7 +372,8 @@ internal static class ClauseValidator
                     $"'query' reads the temporary table {temporary.BaseIdentifier.Value}, which exists only in the "
                     + "session that creates it.",
                     "Replace it with the query that fills it, as a derived table or a CTE, or with the table its "
-                    + "rows come from.",
+                    + "rows come from. A global temporary table (##name) is accepted, while the session that created "
+                    + "it lasts.",
                     new { query = QueryExample });
         }
 
@@ -715,8 +716,9 @@ internal static class ClauseValidator
 
     /// <summary>
     /// Finds, in a query compiled on its own, the first name that only exists where the query came from: a
-    /// variable, a table variable, or a temporary table. A table variable is found before the variable
-    /// inside it, since a parent is visited before its children.
+    /// variable, a table variable, or a local temporary table. A table variable is found before the variable
+    /// inside it, since a parent is visited before its children. A global temporary table (##name) is not one:
+    /// every session sees it while the one that created it lasts, and a query on it compiles from any.
     /// </summary>
     private sealed class LocalReferenceFinder : TSqlFragmentVisitor
     {
@@ -728,7 +730,7 @@ internal static class ClauseValidator
 
         public override void Visit(SchemaObjectName node)
         {
-            if (node.BaseIdentifier?.Value is ['#', ..]) Found ??= node;
+            if (node.BaseIdentifier?.Value is ['#', ..] and not ['#', '#', ..]) Found ??= node;
         }
     }
 }

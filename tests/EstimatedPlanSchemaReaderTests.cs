@@ -402,6 +402,28 @@ public class EstimatedPlanSchemaReaderTests
         Assert.That(ex!.Message, Does.StartWith("SQL Server could not compile the query (error 207)"));
     }
 
+    /// <remarks>Another session holds the table, filled, as a global temporary table is meant to be shared.</remarks>
+    [Test]
+    public void Query_OnAGlobalTemporaryTable_IsCompiledForTheRowsItHolds()
+    {
+        using var holder = new SqlConnection(new SqlConnectionStringBuilder(_db.ConnectionString) { Pooling = false }.ConnectionString);
+        holder.Open();
+        Execute(holder, """
+            CREATE TABLE ##EstimatedPlanGlobal (v INT);
+            INSERT INTO ##EstimatedPlanGlobal SELECT TOP (5000) 1 FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+            """);
+
+        var statement = Query("SELECT COUNT(*) FROM ##EstimatedPlanGlobal").GetProperty("statements")[0];
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(statement.GetProperty("has_plan").GetBoolean(), Is.True);
+            Assert.That(statement.TryGetProperty("temporary_tables", out _), Is.False);
+            Assert.That(statement.GetProperty("operators").EnumerateArray()
+                .Select(o => o.TryGetProperty("est_rows", out var rows) ? rows.GetDouble() : 0), Has.Some.EqualTo(5000));
+        });
+    }
+
     [Test]
     public void Query_NamingADatabaseThatDoesNotExist_FailsAsTheCompilationSaysIt()
     {

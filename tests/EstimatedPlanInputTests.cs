@@ -60,6 +60,7 @@ public class EstimatedPlanInputTests
     [TestCase("SELECT * FROM ElektoMcpTest.financeiro.Posicao", TestName = "Query_Accepts_ATableInAnotherDatabaseOfThisServer")]
     [TestCase("SELECT * FROM dbo.fn_InstrumentosVencendoEm(30)", TestName = "Query_Accepts_AUserDefinedFunction")]
     [TestCase("SELECT Codigo FROM dbo.Instrumento WHERE Descricao = '@d; DELETE FROM #t'", TestName = "Query_Accepts_WhatLooksRefusedInsideAString")]
+    [TestCase("SELECT * FROM ##Posicao", TestName = "Query_Accepts_AGlobalTemporaryTable")]
     public void Query_Accepts(string query) =>
         Assert.DoesNotThrow(() => ClauseValidator.RequireSelectQuery(query));
 
@@ -278,6 +279,19 @@ public class EstimatedPlanInputTests
             Assert.That(access.Denied, Is.True);
             Assert.That(ex.Message, Does.EndWith("it is denied here to [NoPlans], [reader]."));
             Assert.That(ex.Hint, Does.Not.Contain("GRANT SHOWPLAN"));
+        });
+    }
+
+    [TestCase("PC", "a CLR procedure", TestName = "NotTransactSql_ClrProcedure_IsCalledOne")]
+    [TestCase("X", "an extended stored procedure", TestName = "NotTransactSql_ExtendedProcedure_IsCalledOne")]
+    public void NotTransactSql_SaysWhatTheProcedureIs_AndPointsToQuery(string type, string kind)
+    {
+        var ex = SchemaReader.NotTransactSql("[dbo].[ClrProc]", type);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(ex.Message, Does.StartWith($"[dbo].[ClrProc] is {kind}"));
+            Assert.That(ex.Hint, Does.Contain("'query'"));
         });
     }
 

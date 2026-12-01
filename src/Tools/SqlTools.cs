@@ -582,7 +582,8 @@ public sealed class SqlTools
         "the plans that actually ran use get_query_store_history and get_query_plan_summary. A procedure that fills a " +
         "temporary table with SELECT ... INTO and then reads it cannot be compiled without running: pass its " +
         "statements in 'query' instead. Statements reading a temporary table or table variable are estimated as if it " +
-        "were empty, and dynamic SQL is not compiled. Needs SHOWPLAN on the database, plus EXECUTE on the procedure or " +
+        "were empty, dynamic SQL is not compiled, and a CLR procedure has no plan to compile. Needs SHOWPLAN on the " +
+        "database, plus EXECUTE on the procedure or " +
         "SELECT on what the query reads.")]
     public string get_estimated_plan(
         [Description("Name of the database as registered in the configuration.")]
@@ -603,8 +604,9 @@ public sealed class SqlTools
         string parameters = "",
         [Description("One SELECT to compile instead of a procedure, with literal values where a procedure would " +
                      "have parameters (a variable has no value here). CTEs, UNION, subqueries and query hints " +
-                     "(OPTION) are accepted; INTO, any other statement, temporary tables, linked servers and system " +
-                     "functions that open files are refused. At most 32768 characters. " +
+                     "(OPTION) are accepted, and so are global temporary tables (##name); INTO, any other statement, " +
+                     "local temporary tables (#name), linked servers and system functions that open files are " +
+                     "refused. At most 32768 characters. " +
                      "Example: \"SELECT SecurityId, SUM(Price) FROM dbo.Quote WHERE ReferenceDate = '2026-11-27' GROUP BY SecurityId\"")]
         string query = "",
         [Description("Number of one statement to return alone, its statement_number. 0 (default) returns every " +

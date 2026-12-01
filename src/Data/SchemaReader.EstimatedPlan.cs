@@ -126,7 +126,8 @@ public sealed partial class SchemaReader
     private sealed record CompileSettings(bool AutoCreate, bool AutoUpdate, bool AutoUpdateAsync, DateTime Started);
 
     /// <summary>The procedure a call names, as the catalog holds it.</summary>
-    private sealed record EstimatedProcedure(int ObjectId, string Schema, string Name, bool CanExecute)
+    /// <param name="Type">sys.objects.type: P for T-SQL; PC (CLR), X (extended) and RF (replication filter) are listed too.</param>
+    private sealed record EstimatedProcedure(int ObjectId, string Schema, string Name, bool CanExecute, string Type)
     {
         public string Quoted => $"{QuoteName(Schema)}.{QuoteName(Name)}";
     }
@@ -427,16 +428,20 @@ public sealed partial class SchemaReader
         return new CompileSettings(reader.GetBoolean(0), reader.GetBoolean(1), reader.GetBoolean(2), reader.GetDateTime(3));
     }
 
+    /// <summary>
+    /// The procedure the call names, of any kind list_procedures lists (sys.procedures), so that one that is not
+    /// T-SQL is refused for what it is rather than reported as invisible.
+    /// </summary>
     private EstimatedProcedure ResolveProcedure(SqlConnection conn, string name, string? schema)
     {
         using var cmd = CreateCommand(conn, """
-            SELECT o.object_id, s.name, o.name,
-                   CAST(ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(s.name) + '.' + QUOTENAME(o.name), 'OBJECT', 'EXECUTE'), 0) AS bit)
-            FROM sys.objects o
-            JOIN sys.schemas s ON s.schema_id = o.schema_id
-            WHERE o.name = @name
+            SELECT p.object_id, s.name, p.name,
+                   CAST(ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(s.name) + '.' + QUOTENAME(p.name), 'OBJECT', 'EXECUTE'), 0) AS bit),
+                   p.type
+            FROM sys.procedures p
+            JOIN sys.schemas s ON s.schema_id = p.schema_id
+            WHERE p.name = @name
               AND (@schema IS NULL OR s.name = @schema)
-              AND o.type = 'P'
             ORDER BY s.name;
             """);
         cmd.Parameters.AddWithValue("@name", name);
@@ -445,9 +450,11 @@ public sealed partial class SchemaReader
         var found = new List<EstimatedProcedure>();
         using (var reader = cmd.ExecuteReader())
             while (reader.Read())
-                found.Add(new EstimatedProcedure(reader.GetInt32(0), reader.GetString(1), reader.GetString(2), reader.GetBoolean(3)));
+                found.Add(new EstimatedProcedure(reader.GetInt32(0), reader.GetString(1), reader.GetString(2), reader.GetBoolean(3),
+                    reader.GetString(4).Trim()));
 
-        if (found.Count == 1) return found[0];
+        if (found.Count == 1)
+            return found[0].Type == "P" ? found[0] : throw NotTransactSql(found[0]);
 
         if (found.Count > 1)
             throw new ToolInputException(
@@ -462,6 +469,29 @@ public sealed partial class SchemaReader
             + "DEFINITION on the database). list_procedures lists the ones it can see. " + CheckPermissionsHint,
             null);
     }
+
+    /// <summary>
+    /// The refusal for a procedure whose code is not T-SQL: SQL Server has no plan to compile for it. Measured on
+    /// SQL Server 2025, a CLR procedure under SHOWPLAN comes back as the EXECUTE alone, with no plan.
+    /// </summary>
+    internal static ToolInputException NotTransactSql(string quoted, string type)
+    {
+        var kind = type switch
+        {
+            "PC" => "a CLR procedure: its code is .NET, run by SQL Server's CLR, and SQL Server compiles no plan for it",
+            "X" => "an extended stored procedure: its code is a DLL, and SQL Server compiles no plan for it",
+            "RF" => "a replication filter procedure, which only replication runs",
+            _ => $"a procedure of type {type}, which get_estimated_plan does not compile"
+        };
+        return new ToolInputException(
+            $"{quoted} is {kind}.",
+            "get_estimated_plan compiles T-SQL procedures. Compile the queries this one sends to SQL Server, if any, "
+            + "one at a time in 'query'.",
+            null);
+    }
+
+    private static ToolInputException NotTransactSql(EstimatedProcedure procedure) =>
+        NotTransactSql(procedure.Quoted, procedure.Type);
 
     private List<DeclaredParameter> ReadDeclaredParameters(SqlConnection conn, int objectId)
     {
