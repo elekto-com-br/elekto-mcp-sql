@@ -3,6 +3,41 @@
 What changed in each version of Elekto.Mcp.Sql, the newest first. Each section is also the text of
 that version's [GitHub Release](https://github.com/elekto-com-br/elekto-mcp-sql/releases).
 
+## 2.5.0 - 2026-12-01
+
+A new tool, `get_estimated_plan`, 28 in all, and a fix for 2.4.0, whose Query Store tools failed on
+every call on SQL Server 2017 and 2019. No field is removed or renamed: some results gain fields.
+
+| New tool | What it answers |
+| -------- | --------------- |
+| `get_estimated_plan` | The plan SQL Server would compile now for a stored procedure called with given values, or for one SELECT written with literal values, summarized the way `get_query_plan_summary` summarizes a Query Store plan: compiled parameter values, statistics used, warnings, missing indexes and the costliest operators; `statement` picks one statement of a long procedure |
+
+`get_estimated_plan` runs nothing. It compiles under `SET SHOWPLAN_XML ON`, inside a transaction
+that it rolls back, and checks that SHOWPLAN is off again before the connection goes back to the
+pool, or keeps the connection out of it. A procedure's parameters take their values as an `EXEC`
+would read them, and reach SQL Server as typed parameters, never written into the command. `query`
+has to be one SELECT and, like `query_table`'s clauses, may not reach past the connection the tool
+was given nor call the system functions that open a file or a URL. Where the database creates and
+updates statistics by itself, compiling may do so, as running the query would, and the answer names
+the statistics it changed. A procedure whose plan is in the cache comes back with that plan,
+compiled for the values of the run that cached it, and the answer says so. A procedure that fills a
+temporary table with `SELECT ... INTO` and then reads it cannot be compiled without running it, and
+the answer points to `query` instead.
+
+The tool needs `SHOWPLAN` in the database and, for a procedure, `EXECUTE` on it, which also lets the
+login run that procedure outside this server, with whatever it changes;
+[Recommended permissions](https://github.com/elekto-com-br/elekto-mcp-sql#recommended-permissions)
+explains both.
+
+| Change in an existing tool | Why |
+| -------------------------- | --- |
+| `list_query_store_regressions`, `find_query_store_queries`, `get_query_store_history` and `get_query_plan_summary` work on SQL Server 2017 and 2019, and `check_permissions` no longer reports SELECT on `sys.query_store_query_variant` as denied there | That view exists only from SQL Server 2022, and `HAS_PERMS_BY_NAME` answers 0 for a view that does not exist, as for one denied, so 2.4.0 took its absence for a DENY and refused every call |
+| `check_permissions` gains an `estimated_plan` area, and its `grant_script` grants `SHOWPLAN` where it is missing; a DENY of it is named instead | `get_estimated_plan` needs it. `EXECUTE` stays out of the script: it is granted per procedure, and lets the login run it |
+| `get_query_plan_summary` numbers each statement (`statement_number`) and, where they apply, names the procedure a nested statement belongs to (`called_procedure`), the temporary tables and table variables it reads (`temporary_tables`) and its share of the plan's cost (`cost_percent`); the result gains `statements_shown` | It shares its summary with `get_estimated_plan`, whose plans hold whole procedures |
+| `get_query_plan_summary` leaves out of `statement_text` the `;` that ended the statement before it and the `CREATE PROCEDURE ... AS` before a module's first statement, and gives a cursor operation the cost of its plan | SQL Server keeps both around the statements of a module, and the statement of a cursor carries no cost of its own, so it had no `estimated_cost` |
+| In `get_query_plan_summary`, a plan with more than 20 statements keeps the costliest 20, in the order they run, and lists them all in `statement_index` | It kept the first 20 |
+| `query_table` answers a `where` or `order_by` that names a database that does not exist with SQL Server's error about the name written | The check for refused functions read that database's `sys.all_objects` first, and failed with "Invalid object name 'db.sys.all_objects'" |
+
 ## 2.4.0 - 2026-11-29
 
 Six new tools for when a query is slow or its plan changed, 27 in all, and fixes to figures that
