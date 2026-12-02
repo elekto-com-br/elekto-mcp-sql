@@ -160,19 +160,53 @@ public class PlanCacheInputTests
 
     #region Wait resources
 
-    [TestCase("KEY: 13:72057594047234048 (8194443284a0)", "KEY", 13, 72057594047234048L, null)]
-    [TestCase("HOBT: 7:72057594043170816", "HOBT", 7, 72057594043170816L, null)]
-    [TestCase("OBJECT: 13:1221579390:0", "OBJECT", 13, null, 1221579390)]
-    [TestCase("TAB: 5:261575970:1", "OBJECT", 5, null, 261575970)]
-    [TestCase("PAGE: 13:1:416 ", "PAGE", 13, null, null)]
-    [TestCase("RID: 5:1:104:3", "RID", 5, null, null)]
-    [TestCase("2:1:3", "PAGE", 2, null, null)]
-    public void WaitResource_IsRead(string text, string kind, int database, long? hobt, int? objectId)
+    [TestCase("KEY: 13:72057594047234048 (8194443284a0)", "KEY", 13, 72057594047234048L, null, null, null)]
+    [TestCase("HOBT: 7:72057594043170816", "HOBT", 7, 72057594043170816L, null, null, null)]
+    [TestCase("OBJECT: 13:1221579390:0", "OBJECT", 13, null, 1221579390, null, null)]
+    [TestCase("TAB: 5:261575970:1", "OBJECT", 5, null, 261575970, null, null)]
+    [TestCase("PAGE: 13:1:416 ", "PAGE", 13, null, null, 1, 416L)]
+    [TestCase("RID: 5:1:104:3", "RID", 5, null, null, 1, 104L)]
+    [TestCase("2:1:3", "PAGE", 2, null, null, 1, 3L)]
+    // Optimized locking (SQL Server 2025): the transaction waited on, then the row's resource.
+    [TestCase("XACT: 5:12771:0 KEY: 5:72057594046840832 (8194443284a0)", "KEY", 5, 72057594046840832L, null, null, null)]
+    [TestCase("XACT: 13:12792:0 RID: 13:1:11688:6", "RID", 13, null, null, 1, 11688L)]
+    public void WaitResource_IsRead(string text, string kind, int database, long? hobt, int? objectId, int? file, long? page)
     {
         var resource = SchemaReader.WaitResource.Parse(text);
 
-        Assert.That(resource, Is.EqualTo(new SchemaReader.WaitResource(kind, database, hobt, objectId)));
+        Assert.That(resource, Is.EqualTo(new SchemaReader.WaitResource(kind, database, hobt, objectId, file, page)));
     }
+
+    /// <remarks>Each description as SQL Server 2025 wrote it for a lock wait, with and without optimized locking.</remarks>
+    [TestCase("keylock hobtid=72057594046840832 dbid=5 id=lock1c14c02f600 mode=X associatedObjectId=72057594046840832",
+        "KEY", 5, 72057594046840832L, null, null, null)]
+    [TestCase("pagelock fileid=1 pageid=440 dbid=5 subresource=FULL id=lock1c2a0ddc500 mode=X associatedObjectId=72057594046840832",
+        "PAGE", 5, 72057594046840832L, null, 1, 440L)]
+    [TestCase("ridlock fileid=1 pageid=11072 dbid=5 id=lock1c2a5965c00 mode=X associatedObjectId=72057594046906368",
+        "RID", 5, 72057594046906368L, null, 1, 11072L)]
+    [TestCase("objectlock lockPartition=0 objid=1541580530 subresource=FULL dbid=5 id=lock1c119d04500 mode=X associatedObjectId=1541580530",
+        "OBJECT", 5, null, 1541580530, null, null)]
+    [TestCase("xactlock xdesIdLow=12771 xdesIdHigh=0 dbid=5 id=lock1c143889580 mode=X UnderlyingResource  keylock hobtid=72057594046840832 dbid=5",
+        "KEY", 5, 72057594046840832L, null, null, null)]
+    [TestCase("xactlock xdesIdLow=12792 xdesIdHigh=0 dbid=13 id=lock1c14cac4f80 mode=X UnderlyingResource  ridlock fileid=1 pageid=11688 dbid=13",
+        "RID", 13, null, null, 1, 11688L)]
+    public void WaitResource_IsReadFromATasksDescription(
+        string description, string kind, int database, long? hobt, int? objectId, int? file, long? page)
+    {
+        var resource = SchemaReader.WaitResource.FromDescription(description);
+
+        Assert.That(resource, Is.EqualTo(new SchemaReader.WaitResource(kind, database, hobt, objectId, file, page)));
+    }
+
+    [TestCase(null)]
+    [TestCase("")]
+    [TestCase("exchangeEvent id=Pipe1c38dbfee80 WaitType=e_waitPipeGetRow waiterType=Coordinator nodeId=1 tid=0 ownerActivity=sentData")]
+    [TestCase("SyncPoint id=SyncPoint1c1195223e0 logicalOperatorType=Aggregate physicalOperatorType=Hash Match WaitType=HTBUILD_AGG")]
+    [TestCase("5:1:440")]
+    [TestCase("applicationlock hash=Elekto1a2b3c databasePrincipalId=0 dbid=5 id=lock1c1 mode=X")]
+    [TestCase("keylock hobtid=72057594046840832 id=lock1c14c02f600 mode=X")]
+    public void WaitResource_FromADescriptionOfNoLockOnATable_IsNull(string? description) =>
+        Assert.That(SchemaReader.WaitResource.FromDescription(description), Is.Null);
 
     [TestCase(null)]
     [TestCase("")]

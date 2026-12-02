@@ -12,8 +12,9 @@ namespace Elekto.Mcp.Sql.Tests;
 /// <summary>
 /// get_active_requests against sessions that block one another for real: a session in master that updated a row of
 /// this database and sits idle with its transaction open, a second that holds a row of its own and waits for the
-/// first, and a third that waits for the second. Then the logins without the server permission, with it denied, and
-/// with it.
+/// first, and a third that waits for the second; a page lock; a parallel request blocked through one of its workers;
+/// writers under optimized locking, where the server can turn it on. Then the logins without the server permission,
+/// with it denied, and with it.
 /// </summary>
 [TestFixture]
 public class ActiveRequestsSchemaReaderTests
@@ -117,16 +118,8 @@ public class ActiveRequestsSchemaReaderTests
     }
 
     [Test]
-    public void PageWait_IsNamedFromThePage_OnSqlServer2019AndLater()
+    public void PageLockWait_IsNamedByThePartitionItsTaskWaitsOn()
     {
-        using var probe = new SqlConnection(_db.ConnectionString);
-        probe.Open();
-        using (var version = probe.CreateCommand())
-        {
-            version.CommandText = "SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS int);";
-            if ((int)version.ExecuteScalar()! < 15) Assert.Ignore("page_resource and sys.dm_db_page_info came with SQL Server 2019.");
-        }
-
         using var scene = BlockingScene.Start(_db,
             holder: "BEGIN TRANSACTION; SELECT COUNT(*) FROM dbo.LockProbe WITH (PAGLOCK, XLOCK) WHERE Id = 1500;",
             holderDatabase: TestDatabase.DatabaseName,
@@ -137,9 +130,134 @@ public class ActiveRequestsSchemaReaderTests
         Assert.Multiple(() =>
         {
             Assert.That(waiting.GetProperty("wait_resource").GetString(), Does.StartWith("PAGE:"));
+            Assert.That(waiting.GetProperty("wait_resource_description").GetString(), Does.StartWith("pagelock"));
             Assert.That(waiting.GetProperty("wait_object").GetString(), Is.EqualTo("dbo.LockProbe"));
             Assert.That(waiting.GetProperty("wait_index").GetString(), Is.EqualTo("PK_LockProbe"));
         });
+    }
+
+    /// <remarks>
+    /// The request itself waits on its workers (CXCONSUMER, or CXPACKET before SQL Server 2016 SP2), with no
+    /// blocking_session_id; one worker waits on the head's lock, which only sys.dm_os_waiting_tasks shows. The
+    /// 1 = (SELECT 1) keeps the plan from being trivial, which SQL Server never makes parallel, hint or not.
+    /// </remarks>
+    [Test]
+    public void ParallelRequest_BlockedThroughOneWorker_GivesThatWorkersWaitAndTable()
+    {
+        using var scene = BlockingScene.Start(_db,
+            holder: "BEGIN TRANSACTION; UPDATE dbo.LockProbe SET V = V + 1 WHERE Id = 1500;",
+            holderDatabase: TestDatabase.DatabaseName,
+            waiter: "SELECT COUNT(*) FROM dbo.LockProbe WITH (READCOMMITTEDLOCK) WHERE V >= 0 AND 1 = (SELECT 1) "
+                    + "OPTION (MAXDOP 4, USE HINT('ENABLE_PARALLEL_PLAN_PREFERENCE'));");
+
+        var result = Parse(Owner.GetActiveRequests(50));
+        var waiting = Request(result, scene.Waiting);
+        Assume.That(waiting.GetProperty("dop").GetInt32(), Is.GreaterThan(1),
+            "SQL Server ran the query serially: Express editions, LocalDB among them, make no parallel plan "
+            + "(NoParallelPlansInDesktopOrExpressEdition), nor does a server with a single scheduler.");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(waiting.GetProperty("wait_type").GetString(), Does.StartWith("CX"));
+            Assert.That(waiting.GetProperty("task_wait_type").GetString(), Does.StartWith("LCK_M_"));
+            Assert.That(waiting.GetProperty("blocking_session_id").GetInt32(), Is.EqualTo(scene.Head));
+            Assert.That(waiting.GetProperty("head_blocker_session_id").GetInt32(), Is.EqualTo(scene.Head));
+            Assert.That(waiting.GetProperty("wait_object").GetString(), Is.EqualTo("dbo.LockProbe"));
+            Assert.That(waiting.GetProperty("wait_index").GetString(), Is.EqualTo("PK_LockProbe"));
+            Assert.That(result.GetProperty("blocked_count").GetInt32(), Is.EqualTo(1));
+        });
+    }
+
+    /// <remarks>
+    /// Under optimized locking a writer waits on the transaction that modified the row, and wait_resource puts that
+    /// transaction before the row: "XACT: 5:12771:0 KEY: 5:72057594046840832 (8194443284a0)". It needs SQL Server
+    /// 2025, or Azure SQL Database, with accelerated database recovery, which Express editions, LocalDB among them,
+    /// cannot turn on; elsewhere the test is ignored.
+    /// </remarks>
+    [Test]
+    public void OptimizedLocking_AWriterWaitingOnTheRowsTransaction_IsNamedByTheRow()
+    {
+        const string database = TestDatabase.DatabaseName + "_OptimizedLocking";
+        using var master = new SqlConnection(_db.ConnectionStringFor("master"));
+        master.Open();
+        DropDatabaseIfExists(master, database);
+        Execute(master, $"CREATE DATABASE [{database}];");
+        try
+        {
+            try
+            {
+                Execute(master, $"ALTER DATABASE [{database}] SET ACCELERATED_DATABASE_RECOVERY = ON;");
+                Execute(master, $"ALTER DATABASE [{database}] SET OPTIMIZED_LOCKING = ON;");
+            }
+            catch (SqlException ex)
+            {
+                Assert.Ignore($"Optimized locking cannot be turned on in this server: {ex.Message}");
+            }
+
+            using (var conn = new SqlConnection(_db.ConnectionStringFor(database)))
+            {
+                conn.Open();
+                Execute(conn, "CREATE TABLE dbo.RowProbe (Id INT NOT NULL CONSTRAINT PK_RowProbe PRIMARY KEY, V INT NOT NULL);");
+                Execute(conn, "CREATE TABLE dbo.HeapProbe (Id INT NOT NULL, V INT NOT NULL);");
+                foreach (var table in new[] { "RowProbe", "HeapProbe" })
+                    Execute(conn, $"INSERT INTO dbo.{table} (Id, V) SELECT TOP (100) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), 0 FROM sys.all_objects;");
+            }
+
+            var reader = new SchemaReader(_db.ConnectionStringFor(database));
+            JsonElement Waiting(string table)
+            {
+                using var scene = BlockingScene.Start(_db,
+                    holder: $"BEGIN TRANSACTION; UPDATE dbo.{table} SET V = V + 1 WHERE Id = 7;", holderDatabase: database,
+                    waiter: $"UPDATE dbo.{table} SET V = V + 1 WHERE Id = 7;", waiterDatabase: database);
+                return Request(Parse(reader.GetActiveRequests(50)), scene.Waiting);
+            }
+            var key = Waiting("RowProbe");
+            var row = Waiting("HeapProbe");
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(key.GetProperty("wait_type").GetString(), Does.StartWith("LCK_M_S_XACT"));
+                Assert.That(key.GetProperty("wait_resource").GetString(), Does.StartWith("XACT:").And.Contain("KEY:"));
+                Assert.That(key.GetProperty("wait_resource_description").GetString(), Does.Contain("UnderlyingResource"));
+                Assert.That(key.GetProperty("wait_object").GetString(), Is.EqualTo("dbo.RowProbe"));
+                Assert.That(key.GetProperty("wait_index").GetString(), Is.EqualTo("PK_RowProbe"));
+
+                // A heap row's description names no partition, so the page it is on names the table.
+                Assert.That(row.GetProperty("wait_resource").GetString(), Does.StartWith("XACT:").And.Contain("RID:"));
+                Assert.That(row.GetProperty("wait_object").GetString(), Is.EqualTo("dbo.HeapProbe"));
+                Assert.That(row.GetProperty("wait_page_type").GetString(), Is.EqualTo("DATA_PAGE"));
+            });
+        }
+        finally
+        {
+            DropDatabaseIfExists(master, database);
+        }
+    }
+
+    [Test]
+    public void PageLookup_NamesTheTableIndexAndTypeOfAPage_OnSqlServer2019AndLater()
+    {
+        using var conn = new SqlConnection(_db.ConnectionString);
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS int), DB_ID(), pl.file_id, pl.page_id
+            FROM dbo.LockProbe CROSS APPLY sys.fn_PhysLocCracker(%%physloc%%) pl
+            WHERE Id = 1500;
+            """;
+        int major, database, file;
+        long page;
+        using (var located = cmd.ExecuteReader())
+        {
+            located.Read();
+            (major, database, file, page) = (located.GetInt32(0), Convert.ToInt32(located.GetValue(1)),
+                Convert.ToInt32(located.GetValue(2)), Convert.ToInt64(located.GetValue(3)));
+        }
+        if (major < 15) Assert.Ignore("sys.dm_db_page_info came with SQL Server 2019.");
+
+        var pages = Owner.ReadPageObjects(conn, [(42, new SchemaReader.WaitResource("PAGE", database, null, null, file, page))]);
+
+        Assert.That(pages[42], Is.EqualTo(("dbo.LockProbe", "PK_LockProbe", "DATA_PAGE")));
     }
 
     #region Permissions
@@ -221,6 +339,15 @@ public class ActiveRequestsSchemaReaderTests
         cmd.ExecuteNonQuery();
     }
 
+    private static void DropDatabaseIfExists(SqlConnection master, string database) =>
+        Execute(master, $"""
+            IF DB_ID('{database}') IS NOT NULL
+            BEGIN
+                ALTER DATABASE [{database}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+                DROP DATABASE [{database}];
+            END
+            """);
+
     /// <summary>
     /// Three sessions of the test server's login, unpooled: the head holds a lock and runs nothing; the waiting one
     /// holds a row of its own, then waits for the head; the last waits for the waiting one. Disposing rolls the head
@@ -248,7 +375,9 @@ public class ActiveRequestsSchemaReaderTests
         /// <param name="holder">What the head runs, opening the transaction that holds the lock.</param>
         /// <param name="holderDatabase">The database the head runs it from: by default master, so the chain leaves the database.</param>
         /// <param name="waiter">What the waiting session runs once it holds its own row; without the default, no third session.</param>
-        public static BlockingScene Start(TestDatabase db, string? holder = null, string holderDatabase = "master", string? waiter = null)
+        /// <param name="waiterDatabase">The database the waiting session runs in.</param>
+        public static BlockingScene Start(TestDatabase db, string? holder = null, string holderDatabase = "master", string? waiter = null,
+            string waiterDatabase = TestDatabase.DatabaseName)
         {
             var unpooled = (string database) => new SqlConnectionStringBuilder(db.ConnectionStringFor(database)) { Pooling = false }.ConnectionString;
             var withThird = holder is null;
@@ -256,7 +385,7 @@ public class ActiveRequestsSchemaReaderTests
             var head = Open(unpooled(holderDatabase));
             Execute(head, holder ?? $"BEGIN TRANSACTION; UPDATE [{TestDatabase.DatabaseName}].dbo.LockProbe SET V = V + 1 WHERE Id = 1;");
 
-            var waiting = Open(unpooled(TestDatabase.DatabaseName));
+            var waiting = Open(unpooled(waiterDatabase));
             if (withThird) Execute(waiting, "BEGIN TRANSACTION; UPDATE dbo.LockProbe SET V = V + 1 WHERE Id = 2;");
             var waitingTask = Background(waiting, waiter ?? "SELECT V FROM dbo.LockProbe WHERE Id = 1;");
             var scene = new BlockingScene(head, waiting, null, waitingTask, null, SessionId(head), SessionId(waiting), 0);
@@ -288,7 +417,10 @@ public class ActiveRequestsSchemaReaderTests
             return cmd.ExecuteNonQueryAsync();
         }
 
-        /// <summary>Waits, up to 15 seconds, until SQL Server shows <paramref name="session"/> blocked.</summary>
+        /// <summary>
+        /// Waits, up to 15 seconds, until SQL Server shows <paramref name="session"/> blocked by another: in its request,
+        /// or, for a parallel request, in one of its tasks.
+        /// </summary>
         private void WaitUntilBlocked(TestDatabase db, int session)
         {
             using var observer = new SqlConnection(db.ConnectionStringFor("master"));
@@ -297,7 +429,13 @@ public class ActiveRequestsSchemaReaderTests
             while (DateTime.UtcNow < deadline)
             {
                 using var cmd = observer.CreateCommand();
-                cmd.CommandText = $"SELECT COUNT(*) FROM sys.dm_exec_requests WHERE blocking_session_id <> 0 AND session_id = {session};";
+                cmd.CommandText = $"""
+                    SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.dm_exec_requests
+                                             WHERE session_id = {session} AND blocking_session_id NOT IN (0, {session}))
+                                  OR EXISTS (SELECT 1 FROM sys.dm_os_waiting_tasks
+                                             WHERE session_id = {session} AND blocking_session_id <> {session})
+                                THEN 1 ELSE 0 END;
+                    """;
                 if ((int)cmd.ExecuteScalar()! == 1) return;
                 Thread.Sleep(100);
             }

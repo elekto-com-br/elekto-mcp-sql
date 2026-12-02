@@ -31,11 +31,20 @@ namespace Elekto.Mcp.Sql.Data;
 /// zero are SQL Server's for blockers it cannot name.
 /// </para>
 /// <para>
-/// Wait resources in this database are named where the catalog allows: a KEY or HOBT by its partition, an OBJECT by its
-/// id, and from SQL Server 2019, where sys.dm_exec_requests has page_resource, a page by sys.dm_db_page_info. That
-/// function latches the page, so it gets a few seconds and no more. With optimized locking (SQL Server 2025) a writer
-/// waits on the transaction that holds the row, with wait types and resources of other names; they are reported as
-/// SQL Server gives them.
+/// A lock wait is named by what the waiting task's resource_description (sys.dm_os_waiting_tasks) says it is on: a
+/// partition (hobtid, or associatedObjectId for a page or a row lock) or an object, which this database's catalog names,
+/// with the index. That covers a parallel request, whose own wait is on its workers while one of them waits on the lock
+/// (its wait is task_wait_type), and optimized locking (SQL Server 2025, and Azure SQL Database), under which a writer
+/// waits on the transaction that holds the row: the wait types are LCK_M_S_XACT_MODIFY, LCK_M_S_XACT_READ and
+/// LCK_M_S_XACT, wait_resource reads "XACT: 5:12771:0 KEY: 5:72057594046840832 (8194443284a0)", and the description
+/// gives the row's resource after "UnderlyingResource" (measured on SQL Server 2025, with and without RCSI).
+/// wait_resource is read where the description names nothing. A page, which is all a latch wait or, under optimized
+/// locking, a heap row's description gives, is named from SQL Server 2019 by sys.dm_db_page_info; that function latches
+/// the page, so it gets a few seconds and no more.
+/// </para>
+/// <para>
+/// From SQL Server 2022 a request can run a variant of a module's statement (parameter sensitive plan optimization):
+/// its batch is the variant's, with no objectid, and the module is the ObjectID in the PLAN PER VALUE hint that ends it.
 /// </para>
 /// </remarks>
 public sealed partial class SchemaReader
@@ -58,32 +67,99 @@ public sealed partial class SchemaReader
         @"^\s*(?:(?<kind>KEY|OBJECT|TAB|PAGE|RID|HOBT)\s*:\s*)?(?<db>\d+):(?<a>\d+)(?::(?<b>\d+))?",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
-    /// <summary>A lock or latch resource as wait_resource writes it, read as far as naming what it is on allows.</summary>
+    /// <summary>The transaction a writer waits on under optimized locking, which wait_resource writes before the row's resource.</summary>
+    private static readonly Regex TransactionLockPattern = new(
+        @"^\s*XACT\s*:\s*\d+:\d+:\d+\s+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>The kind of lock a task's resource_description starts with, for the kinds that name a partition, a page or an object.</summary>
+    private static readonly Regex LockKindPattern = new(
+        @"^\s*(?<kind>keylock|hobtlock|pagelock|ridlock|objectlock)\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex LockFieldPattern = new(
+        @"\b(?<name>hobtid|dbid|objid|fileid|pageid|associatedObjectId)=(?<value>\d+)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>A lock or latch resource, read as far as naming what it is on allows.</summary>
     /// <param name="Kind">KEY, OBJECT, PAGE, RID or HOBT; TAB, the older name, reads as OBJECT, and a bare page reads as PAGE.</param>
-    internal sealed record WaitResource(string Kind, int DatabaseId, long? HobtId, int? ObjectId)
+    /// <param name="HobtId">The partition of a KEY or HOBT, and of a PAGE or RID lock whose task's description names it.</param>
+    /// <param name="ObjectId">The object of an OBJECT lock.</param>
+    /// <param name="FileId">The file of a PAGE or RID.</param>
+    /// <param name="PageId">The page of a PAGE or RID.</param>
+    internal sealed record WaitResource(
+        string Kind, int DatabaseId, long? HobtId, int? ObjectId, int? FileId = null, long? PageId = null)
     {
+        /// <summary>Whether a database's catalog names it, by its partition or its object.</summary>
+        public bool InCatalog => HobtId is not null || ObjectId is not null;
+
+        /// <summary>Whether it is on a page that sys.dm_db_page_info can read.</summary>
+        public bool OnPage => FileId is not null && PageId is not null;
+
         /// <summary>
         /// The resource of "KEY: 5:72057594044284928 (afe9b5dc1b8a)", "OBJECT: 5:245575913:0", "PAGE: 5:1:104",
-        /// "RID: 5:1:104:3", "HOBT: 5:72057594044284928" or "2:1:3", the form of a page latch; null for every other,
-        /// such as METADATA, APPLICATION or the XACT of optimized locking.
+        /// "RID: 5:1:104:3", "HOBT: 5:72057594044284928" or "2:1:3", the form of a page latch, also after the
+        /// "XACT: 5:12771:0 " that optimized locking writes before the row's resource; null for every other, such as
+        /// METADATA or APPLICATION.
         /// </summary>
         public static WaitResource? Parse(string? text)
         {
             if (string.IsNullOrWhiteSpace(text)) return null;
-            var match = WaitResourcePattern.Match(text);
+            var transaction = TransactionLockPattern.Match(text);
+            var match = WaitResourcePattern.Match(transaction.Success ? text[transaction.Length..] : text);
             if (!match.Success || !int.TryParse(match.Groups["db"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var db))
                 return null;
 
             var kind = match.Groups["kind"].Success ? match.Groups["kind"].Value : "PAGE";
             var a = match.Groups["a"].Value;
+            var b = match.Groups["b"].Value;
             return kind switch
             {
                 "KEY" or "HOBT" when long.TryParse(a, NumberStyles.None, CultureInfo.InvariantCulture, out var hobt) =>
                     new WaitResource(kind, db, hobt, null),
                 "OBJECT" or "TAB" when int.TryParse(a, NumberStyles.None, CultureInfo.InvariantCulture, out var id) =>
                     new WaitResource("OBJECT", db, null, id),
-                "PAGE" or "RID" when match.Groups["b"].Success => new WaitResource(kind, db, null, null),
+                "PAGE" or "RID" when int.TryParse(a, NumberStyles.None, CultureInfo.InvariantCulture, out var file)
+                                     && long.TryParse(b, NumberStyles.None, CultureInfo.InvariantCulture, out var page) =>
+                    new WaitResource(kind, db, null, null, file, page),
                 _ => null
+            };
+        }
+
+        /// <summary>
+        /// The resource of a lock wait as a waiting task's resource_description gives it:
+        /// "keylock hobtid=72057594046840832 dbid=5 id=lock1c143889580 mode=X associatedObjectId=72057594046840832",
+        /// "pagelock fileid=1 pageid=440 dbid=5 subresource=FULL id=lock... mode=IX associatedObjectId=...",
+        /// "ridlock fileid=1 pageid=11072 dbid=5 id=lock... mode=X associatedObjectId=...",
+        /// "objectlock lockPartition=0 objid=245575913 subresource=FULL dbid=5 id=lock... mode=X associatedObjectId=...",
+        /// and under optimized locking "xactlock xdesIdLow=12771 xdesIdHigh=0 dbid=5 id=lock... mode=X UnderlyingResource
+        /// keylock hobtid=72057594046840832 dbid=5", whose row's resource, after UnderlyingResource, carries no
+        /// associatedObjectId. Null for a description of any other wait, such as a latch's or an exchange's.
+        /// </summary>
+        public static WaitResource? FromDescription(string? description)
+        {
+            if (string.IsNullOrWhiteSpace(description)) return null;
+            const string underlying = "UnderlyingResource";
+            var at = description.IndexOf(underlying, StringComparison.Ordinal);
+            var text = at >= 0 ? description[(at + underlying.Length)..] : description;
+
+            var kind = LockKindPattern.Match(text);
+            if (!kind.Success) return null;
+            var fields = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (Match field in LockFieldPattern.Matches(text))
+                fields.TryAdd(field.Groups["name"].Value, field.Groups["value"].Value);
+
+            long? Long(string name) =>
+                fields.TryGetValue(name, out var v) && long.TryParse(v, NumberStyles.None, CultureInfo.InvariantCulture, out var n) ? n : null;
+            int? Int(string name) =>
+                fields.TryGetValue(name, out var v) && int.TryParse(v, NumberStyles.None, CultureInfo.InvariantCulture, out var n) ? n : null;
+
+            if (Int("dbid") is not { } db) return null;
+            return kind.Groups["kind"].Value switch
+            {
+                "keylock" => new WaitResource("KEY", db, Long("hobtid") ?? Long("associatedObjectId"), null),
+                "hobtlock" => new WaitResource("HOBT", db, Long("hobtid") ?? Long("associatedObjectId"), null),
+                "pagelock" => new WaitResource("PAGE", db, Long("associatedObjectId"), null, Int("fileid"), Long("pageid")),
+                "ridlock" => new WaitResource("RID", db, Long("associatedObjectId"), null, Int("fileid"), Long("pageid")),
+                _ => new WaitResource("OBJECT", db, null, Int("objid") ?? Int("associatedObjectId"))
             };
         }
     }
@@ -181,10 +257,9 @@ public sealed partial class SchemaReader
                 "without it SQL Server shows a login its own session alone, without an error, which would read as nothing running");
 
         var unavailable = new List<UnavailableSection>();
-        var hasPageResource = ReadStrings(conn, DiagnosticMarker + """
+        var hasPageInfo = ReadStrings(conn, DiagnosticMarker + """
 
-            SELECT c.name FROM sys.all_columns c
-            WHERE c.object_id = OBJECT_ID('sys.dm_exec_requests') AND c.name = 'page_resource';
+            SELECT N'dm_db_page_info' WHERE OBJECT_ID('sys.dm_db_page_info') IS NOT NULL;
             """).Count > 0;
 
         string serverTime;
@@ -200,13 +275,15 @@ public sealed partial class SchemaReader
                    r.granted_query_memory, r.percent_complete,
                    CONVERT(varchar(18), r.query_hash, 1), CONVERT(varchar(18), r.query_plan_hash, 1),
                    CONVERT(varchar(130), r.plan_handle, 1), r.statement_start_offset, r.statement_end_offset,
-                   st.objectid, OBJECT_SCHEMA_NAME(st.objectid, st.dbid), OBJECT_NAME(st.objectid, st.dbid),
+                   m.objectid, OBJECT_SCHEMA_NAME(m.objectid, m.dbid), OBJECT_NAME(m.objectid, m.dbid),
                    LEFT(t.stmt, {ListedTextLength}), LEN(t.stmt),
-                   s.login_name, s.host_name, s.program_name
+                   s.login_name, s.host_name, s.program_name, pv.variant_id
             FROM sys.dm_exec_requests r
             JOIN sys.dm_exec_sessions s ON s.session_id = r.session_id
             OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) st
             OUTER APPLY ({StatementTextSql("r", "st")}) t
+            OUTER APPLY ({PlanPerValueSql("t.stmt")}) pv
+            CROSS APPLY (SELECT COALESCE(st.objectid, pv.object_id) AS objectid, COALESCE(st.dbid, r.database_id) AS dbid) m
             WHERE r.database_id = DB_ID()
               AND r.session_id <> @@SPID
               AND s.is_user_process = 1
@@ -237,6 +314,7 @@ public sealed partial class SchemaReader
                     ["command"] = Value(3),
                     ["object"] = QualifiedName(reader, 28, 29),
                     ["object_id"] = ModuleId(reader, 27),
+                    ["query_variant_id"] = Value(35),
                     ["statement_text"] = Value(30),
                     ["statement_text_length"] = Value(31),
                     ["start_time"] = Value(4),
@@ -287,6 +365,9 @@ public sealed partial class SchemaReader
                 .FirstOrDefault();
             if (described?.ResourceDescription is { Length: > 0 } description)
                 request.Fields["wait_resource_description"] = description;
+            // A parallel request waits on its workers while one of them waits on another session: that worker's wait.
+            if (described?.WaitType is { Length: > 0 } taskWait && taskWait != request.Fields["wait_type"] as string)
+                request.Fields["task_wait_type"] = taskWait;
         }
 
         var (chains, headOf, members) = BuildBlockingChains(blockerOf, requests.Select(r => r.SessionId).Distinct());
@@ -313,7 +394,7 @@ public sealed partial class SchemaReader
                 if (starts.TryGetValue((int)blocker["session_id"]!, out var begun)) blocker["transaction_begin_time"] = begun;
         }
 
-        NameWaitResources(conn, databaseId, shown, hasPageResource, unavailable);
+        NameWaitResources(conn, databaseId, shown, hasPageInfo, unavailable);
 
         static long WaitMs(ActiveRequest request) =>
             request.Fields.TryGetValue("wait_ms", out var wait) && wait is not null ? Convert.ToInt64(wait, CultureInfo.InvariantCulture) : 0;
@@ -359,12 +440,12 @@ public sealed partial class SchemaReader
     }
 
     /// <summary>A task waiting, as sys.dm_os_waiting_tasks shows it.</summary>
-    private sealed record WaitingTask(int SessionId, int? BlockingSessionId, long WaitMs, string? ResourceDescription);
+    private sealed record WaitingTask(int SessionId, int? BlockingSessionId, long WaitMs, string? ResourceDescription, string? WaitType);
 
     private List<WaitingTask> ReadWaitingTasks(SqlConnection conn)
     {
         using var cmd = CreateDiagnosticCommand(conn, """
-            SELECT wt.session_id, wt.blocking_session_id, wt.wait_duration_ms, wt.resource_description
+            SELECT wt.session_id, wt.blocking_session_id, wt.wait_duration_ms, wt.resource_description, wt.wait_type
             FROM sys.dm_os_waiting_tasks wt
             WHERE wt.session_id IS NOT NULL;
             """);
@@ -375,7 +456,8 @@ public sealed partial class SchemaReader
                 Convert.ToInt32(reader.GetValue(0), CultureInfo.InvariantCulture),
                 reader.IsDBNull(1) ? null : Convert.ToInt32(reader.GetValue(1), CultureInfo.InvariantCulture),
                 reader.IsDBNull(2) ? 0 : Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture),
-                reader.IsDBNull(3) ? null : reader.GetString(3)));
+                reader.IsDBNull(3) ? null : reader.GetString(3),
+                reader.IsDBNull(4) ? null : reader.GetString(4)));
         return tasks;
     }
 
@@ -508,39 +590,47 @@ public sealed partial class SchemaReader
     }
 
     /// <summary>
-    /// Names the table and index each shown request waits on, where its resource is in this database: a KEY or HOBT by
-    /// the partition it locks, an OBJECT by its id, and a page, from SQL Server 2019, by the page's header. Best effort:
-    /// a section SQL Server refuses leaves the resource as SQL Server wrote it.
+    /// Names the table and index each shown request waits on: by the partition or object of the lock, as the waiting
+    /// task's description or wait_resource gives it, where that is in this database; otherwise, from SQL Server 2019, by
+    /// the header of the page it is on, in any database. Best effort: a section SQL Server refuses leaves the resource
+    /// as SQL Server wrote it.
     /// </summary>
     private void NameWaitResources(
-        SqlConnection conn, int databaseId, List<ActiveRequest> shown, bool hasPageResource, List<UnavailableSection> unavailable)
+        SqlConnection conn, int databaseId, List<ActiveRequest> shown, bool hasPageInfo, List<UnavailableSection> unavailable)
     {
-        var parsed = shown
-            .Select(r => (Request: r, Resource: WaitResource.Parse(r.Fields["wait_resource"] as string)))
-            .Where(x => x.Resource is not null && x.Resource.DatabaseId == databaseId)
-            .ToList();
+        WaitResource? Resolve(ActiveRequest request)
+        {
+            var candidates = new[]
+            {
+                WaitResource.FromDescription(request.Fields.GetValueOrDefault("wait_resource_description") as string),
+                WaitResource.Parse(request.Fields.GetValueOrDefault("wait_resource") as string)
+            };
+            return candidates.FirstOrDefault(c => c is { InCatalog: true } && c.DatabaseId == databaseId)
+                   ?? candidates.FirstOrDefault(c => c is { OnPage: true });
+        }
 
-        var hobts = parsed.Where(x => x.Resource!.HobtId is not null).Select(x => x.Resource!.HobtId!.Value).Distinct().ToList();
-        var objects = parsed.Where(x => x.Resource!.ObjectId is not null).Select(x => x.Resource!.ObjectId!.Value).Distinct().ToList();
+        var resolved = shown.Select(r => (Request: r, Resource: Resolve(r))).Where(x => x.Resource is not null).ToList();
+        var cataloged = resolved.Where(x => x.Resource!.InCatalog && x.Resource.DatabaseId == databaseId).ToList();
+        var hobts = cataloged.Where(x => x.Resource!.HobtId is not null).Select(x => x.Resource!.HobtId!.Value).Distinct().ToList();
+        var objects = cataloged.Where(x => x.Resource!.HobtId is null).Select(x => x.Resource!.ObjectId!.Value).Distinct().ToList();
         if (hobts.Count > 0 || objects.Count > 0)
         {
             var names = TrySection(conn, "wait_objects", unavailable, () => ReadResourceNames(conn, hobts, objects));
             if (names is not null)
-                foreach (var (request, resource) in parsed)
+                foreach (var (request, resource) in cataloged)
                 {
-                    var key = resource!.HobtId is { } hobt ? ("H", hobt) : ("O", (long)resource.ObjectId.GetValueOrDefault());
+                    var key = resource!.HobtId is { } hobt ? ("H", hobt) : ("O", (long)resource.ObjectId!.Value);
                     if (!names.TryGetValue(key, out var name)) continue;
                     request.Fields["wait_object"] = name.Object;
                     if (name.Index is not null) request.Fields["wait_index"] = name.Index;
                 }
         }
 
-        var pageWaits = shown.Where(r => r.Fields["wait_resource"] is string text
-                                         && WaitResource.Parse(text) is { Kind: "PAGE" or "RID" })
-            .Select(r => r.SessionId).Distinct().ToList();
-        if (!hasPageResource || pageWaits.Count == 0) return;
+        var pageWaits = resolved.Where(x => !(x.Resource!.InCatalog && x.Resource.DatabaseId == databaseId)).ToList();
+        if (!hasPageInfo || pageWaits.Count == 0) return;
 
-        var pages = TrySection(conn, "wait_pages", unavailable, () => ReadPageObjects(conn, pageWaits));
+        var pages = TrySection(conn, "wait_pages", unavailable,
+            () => ReadPageObjects(conn, pageWaits.Select(x => (x.Request.SessionId, x.Resource!)).ToList()));
         if (pages is null) return;
         foreach (var request in shown)
             if (pages.TryGetValue(request.SessionId, out var page))
@@ -579,25 +669,29 @@ public sealed partial class SchemaReader
     }
 
     /// <summary>
-    /// The object, index and type of the page each session waits on, from page_resource and sys.dm_db_page_info (SQL
-    /// Server 2019 and later). The function latches the page it reads, which a page latch wait means someone holds, so
-    /// it is given a few seconds rather than the command timeout.
+    /// The object, index and type of the page each session waits on, by sys.dm_db_page_info (SQL Server 2019 and later).
+    /// The function latches the page it reads, which a page latch wait means someone holds, so it is given a few seconds
+    /// rather than the command timeout. Its 'DETAILED' mode is the one that fills page_type_desc, which 'LIMITED'
+    /// leaves NULL (measured on SQL Server 2025). The numbers in the batch are those parsed out of SQL Server's own
+    /// text, as integers, never text from a caller.
     /// </summary>
-    private Dictionary<int, (string? Object, string? Index, string? PageType)> ReadPageObjects(SqlConnection conn, List<int> sessionIds)
+    internal Dictionary<int, (string? Object, string? Index, string? PageType)> ReadPageObjects(
+        SqlConnection conn, List<(int SessionId, WaitResource Resource)> waits)
     {
-        var ids = string.Join(", ", sessionIds.Select(id => id.ToString(CultureInfo.InvariantCulture)));
+        var rows = string.Join(", ", waits.Where(w => w.Resource.OnPage).Select(w => string.Create(CultureInfo.InvariantCulture,
+            $"({w.SessionId}, {w.Resource.DatabaseId}, {w.Resource.FileId}, {w.Resource.PageId})")));
+        var pages = new Dictionary<int, (string? Object, string? Index, string? PageType)>();
+        if (rows.Length == 0) return pages;
+
         using var cmd = CreateDiagnosticCommand(conn, $"""
-            SELECT r.session_id, OBJECT_SCHEMA_NAME(pi.object_id, pi.database_id), OBJECT_NAME(pi.object_id, pi.database_id),
+            SELECT v.session_id, OBJECT_SCHEMA_NAME(pi.object_id, pi.database_id), OBJECT_NAME(pi.object_id, pi.database_id),
                    CASE WHEN pi.database_id = DB_ID()
                         THEN (SELECT i.name FROM sys.indexes i WHERE i.object_id = pi.object_id AND i.index_id = pi.index_id) END,
                    pi.page_type_desc
-            FROM sys.dm_exec_requests r
-            CROSS APPLY sys.fn_PageResCracker(r.page_resource) pc
-            CROSS APPLY sys.dm_db_page_info(pc.db_id, pc.file_id, pc.page_id, 'LIMITED') pi
-            WHERE r.page_resource IS NOT NULL AND r.session_id IN ({ids});
+            FROM (VALUES {rows}) v (session_id, database_id, file_id, page_id)
+            CROSS APPLY sys.dm_db_page_info(v.database_id, v.file_id, v.page_id, 'DETAILED') pi;
             """);
         cmd.CommandTimeout = PageLookupTimeoutSeconds;
-        var pages = new Dictionary<int, (string? Object, string? Index, string? PageType)>();
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
             pages.TryAdd(Convert.ToInt32(reader.GetValue(0), CultureInfo.InvariantCulture),

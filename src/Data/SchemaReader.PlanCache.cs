@@ -32,6 +32,16 @@ namespace Elekto.Mcp.Sql.Data;
 /// and the list leaves them out.
 /// </para>
 /// <para>
+/// From SQL Server 2022 a statement whose best plan depends on its parameter values can run as variants (parameter
+/// sensitive plan optimization; from SQL Server 2025 also optional parameter plan optimization). Each variant is
+/// cached as a prepared statement of its own, with its own figures, while the module's plan keeps only the
+/// dispatcher, which has none. sys.dm_exec_sql_text gives a variant no objectid; its text ends in
+/// "option (PLAN PER VALUE(ObjectID = 1589580701, QueryVariantID = 1, ...))", where ObjectID is the module's, or 0
+/// for an ad hoc statement, and that is the one link from the variant to its module (measured on SQL Server 2025).
+/// A module whose statements only call procedures, or only declare, set and test variables, is cached with no
+/// statement that has figures.
+/// </para>
+/// <para>
 /// A plan is read by sys.dm_exec_text_query_plan, whose text escapes the 128 levels of nesting the xml type
 /// allows, and which picks one statement out of the plan by its offsets. Measured on SQL Server 2019 and 2025:
 /// a handle no longer in the cache returns no row, offsets that match no statement return the row with a NULL
@@ -77,6 +87,20 @@ public sealed partial class SchemaReader
     private const string ServerStateSectionNote =
         "SQL Server refused a section that reads server DMVs, which need VIEW SERVER STATE (or, from SQL Server 2022, VIEW "
         + "SERVER PERFORMANCE STATE); 'unavailable' names it with SQL Server's error.";
+
+    private const string VariantNote =
+        "A statement with query_variant_id is a variant: for a statement whose best plan depends on its parameter values, "
+        + "SQL Server can keep several plans and pick one at each run by those values (parameter sensitive plan "
+        + "optimization, from SQL Server 2022; optional parameter plan optimization, from 2025). Each variant is cached "
+        + "as a prepared statement of its own, with its own figures, and its text ends in PLAN PER VALUE(ObjectID = ..., "
+        + "QueryVariantID = ...); object is the module it belongs to, whose own plan keeps only the dispatcher, which "
+        + "counts nothing.";
+
+    private const string DispatcherNote =
+        "A statement of type MULTIPLE PLAN is a dispatcher: it has no plan of its own, and at each run SQL Server picks "
+        + "one of its variants by the parameter values, within the boundaries parameter_sensitive_predicates gives. Each "
+        + "variant is cached as a prepared statement of its own: find_cached_queries, with the module's object_name, "
+        + "lists them with their plan_handle.";
 
     private const string CachedPlanNote =
         "A cached plan is the plan SQL Server compiled and reuses, kept as an estimated plan: nothing measured at run "
@@ -201,7 +225,9 @@ public sealed partial class SchemaReader
         var withSpills = DmvsWithSpills(conn);
         var unavailable = new List<UnavailableSection>();
 
-        var objectFilter = modules is null ? "" : $"AND st.objectid IN ({string.Join(", ", modules.Select(m => m.ObjectId))})";
+        var objectFilter = modules is null
+            ? ""
+            : $"AND COALESCE(st.objectid, pv.object_id) IN ({string.Join(", ", modules.Select(m => m.ObjectId))})";
         var spills = withSpills.Contains("dm_exec_query_stats")
             ? "s.total_spills, s.max_spills, s.last_spills"
             : "CAST(NULL AS bigint), CAST(NULL AS bigint), CAST(NULL AS bigint)";
@@ -220,10 +246,11 @@ public sealed partial class SchemaReader
                 WHERE pa.dbid = DB_ID()
             ),
             statements AS (
-                SELECT h.*, st.objectid, t.stmt
+                SELECT h.*, COALESCE(st.objectid, pv.object_id) AS objectid, pv.variant_id, t.stmt
                 FROM here h
                 CROSS APPLY sys.dm_exec_sql_text(h.sql_handle) st
                 CROSS APPLY ({StatementTextSql("h", "st")}) t
+                OUTER APPLY ({PlanPerValueSql("t.stmt")}) pv
                 WHERE (@pattern IS NULL OR t.stmt LIKE @pattern)
                   AND (st.text IS NULL OR st.text NOT LIKE @self)
                   {objectFilter}
@@ -244,7 +271,8 @@ public sealed partial class SchemaReader
                    s.min_dop, s.max_dop, s.last_dop,
                    s.total_grant_kb, s.max_grant_kb, s.last_grant_kb, s.max_used_grant_kb,
                    {spills},
-                   CAST(CASE WHEN s.stmt LIKE N'%OPTION%(%RECOMPILE%)%' THEN 1 ELSE 0 END AS bit)
+                   CAST(CASE WHEN s.stmt LIKE N'%OPTION%(%RECOMPILE%)%' THEN 1 ELSE 0 END AS bit),
+                   s.variant_id
             FROM statements s
             ORDER BY {order.Sql}, s.last_execution_time DESC, s.plan_handle, s.statement_start_offset;
             """))
@@ -310,6 +338,7 @@ public sealed partial class SchemaReader
                     ["last_spill_pages"] = Nullable(37)
                 };
                 if (reader.GetBoolean(38)) query["option_recompile"] = true;
+                if (!reader.IsDBNull(39)) query["query_variant_id"] = reader.GetInt32(39);
                 queries.Add(query);
             }
         }
@@ -329,13 +358,14 @@ public sealed partial class SchemaReader
         if (queries.Any(q => q.ContainsKey("option_recompile")))
             notes.Add("A statement with option_recompile is compiled at every run (OPTION (RECOMPILE)): the plan cache keeps "
                       + "the figures of its last run alone, so executions is 1, and plan_generation_num counts its compilations.");
+        if (queries.Any(q => q.ContainsKey("query_variant_id"))) notes.Add(VariantNote);
         if (!withSpills.Contains("dm_exec_query_stats")) notes.Add(NoSpillsNote);
         if (!probe.ViewDefinition) notes.Add(HiddenModulesNote);
 
         if (modules is not null)
         {
-            result["module_stats"] = TrySection(conn, "module_stats", unavailable,
-                () => ReadModuleStats(conn, modules, withSpills));
+            var moduleStats = TrySection(conn, "module_stats", unavailable, () => ReadModuleStats(conn, modules, withSpills));
+            result["module_stats"] = moduleStats;
             if (modules.Any(m => m.Type == "IF"))
                 notes.Add("An inline table-valued function has no statements of its own in the plan cache: SQL Server expands "
                           + "it into each query that calls it, and those count where they run.");
@@ -344,9 +374,24 @@ public sealed partial class SchemaReader
                 notes.Add($"{string.Join(", ", recompiled)} {(recompiled.Count == 1 ? "is" : "are")} created WITH RECOMPILE: "
                           + "SQL Server compiles it at every run and caches no plan for it, so the plan cache never holds its "
                           + "statements. The Query Store records them where it is on: find_query_store_queries finds them.");
-            if (queries.Count == 0 && modules.Any(m => !m.Recompiled && m.Type != "IF"))
-                notes.Add("Nothing of it is in the plan cache now: it has not run since its plan left the cache, or since SQL "
-                          + "Server started.");
+            // With no statement listed, the module's own figures tell whether its plan is cached at all: SQL Server keeps
+            // none for a statement that calls a procedure or only handles variables. Unread, they leave it unsaid.
+            if (matched == 0 && moduleStats is not null)
+            {
+                var cached = moduleStats.Select(s => Convert.ToInt32(s["object_id"], CultureInfo.InvariantCulture)).ToHashSet();
+                var expected = modules.Where(m => !m.Recompiled && m.Type != "IF").ToList();
+                var bare = expected.Where(m => cached.Contains(m.ObjectId)).Select(m => $"{m.Schema}.{m.Name}").ToList();
+                var absent = expected.Where(m => !cached.Contains(m.ObjectId)).Select(m => $"{m.Schema}.{m.Name}").ToList();
+                if (bare.Count > 0)
+                    notes.Add($"{string.Join(", ", bare)} {(bare.Count == 1 ? "has its plan" : "have their plans")} in the "
+                              + "cache, as module_stats shows, but no statement with figures: SQL Server keeps none for a "
+                              + "statement that only calls a procedure (EXEC), whose statements count under that procedure's "
+                              + "own name, nor for one that only declares, sets or tests variables.");
+                if (absent.Count > 0)
+                    notes.Add($"Nothing of {string.Join(", ", absent)} is in the plan cache now: "
+                              + $"{(absent.Count == 1 ? "it has" : "they have")} not run since the plan left the cache, or since "
+                              + "SQL Server started.");
+            }
         }
 
         result["notes"] = notes;
@@ -371,6 +416,22 @@ public sealed partial class SchemaReader
                                THEN DATALENGTH({textAlias}.text)
                                ELSE {statsAlias}.statement_end_offset END
                           - {statsAlias}.statement_start_offset) / 2 + 1) AS stmt
+        """;
+
+    /// <summary>
+    /// The module and variant of a statement that is a variant (SQL Server 2022 and later), read from the hint that ends
+    /// its text: "option (PLAN PER VALUE(ObjectID = 1589580701, QueryVariantID = 1, predicate_range(...)))". A derived
+    /// table of object_id, null for a variant of an ad hoc statement, whose ObjectID is 0, and variant_id; no row for a
+    /// statement that is no variant. Each length is a comma's position less a start that CHARINDEX found it from, so
+    /// SUBSTRING never gets a negative one.
+    /// </summary>
+    /// <param name="text">The text, as an SQL expression: the statement's own, or a variant's batch, which holds it alone.</param>
+    private static string PlanPerValueSql(string text) => $"""
+        SELECT NULLIF(TRY_CONVERT(int, SUBSTRING({text}, p.o, NULLIF(CHARINDEX(N',', {text}, p.o), 0) - p.o)), 0) AS object_id,
+               TRY_CONVERT(int, SUBSTRING({text}, v.o, NULLIF(CHARINDEX(N',', {text}, v.o), 0) - v.o)) AS variant_id
+        FROM (SELECT NULLIF(CHARINDEX(N'PLAN PER VALUE(ObjectID = ', {text}), 0) + 26 AS o) p
+        OUTER APPLY (SELECT NULLIF(CHARINDEX(N'QueryVariantID = ', {text}, p.o), 0) + 17 AS o) v
+        WHERE p.o IS NOT NULL
         """;
 
     /// <summary>
@@ -533,12 +594,14 @@ public sealed partial class SchemaReader
         string? planXml = null;
         Dictionary<string, object?> source;
         string? otherDatabase = null;
-        using (var cmd = CreateDiagnosticCommand(conn, """
+        using (var cmd = CreateDiagnosticCommand(conn, $"""
             SELECT tp.query_plan, DB_NAME(tp.dbid), CAST(CASE WHEN tp.dbid = DB_ID() THEN 1 ELSE 0 END AS bit),
-                   st.objectid, OBJECT_SCHEMA_NAME(st.objectid, st.dbid), OBJECT_NAME(st.objectid, st.dbid),
+                   m.objectid, OBJECT_SCHEMA_NAME(m.objectid, m.dbid), OBJECT_NAME(m.objectid, m.dbid),
                    cp.objtype, cp.usecounts, qs.creation_time, qs.last_execution_time
             FROM sys.dm_exec_text_query_plan(@handle, @start, @end) tp
             OUTER APPLY sys.dm_exec_sql_text(@handle) st
+            OUTER APPLY ({PlanPerValueSql("st.text")}) pv
+            CROSS APPLY (SELECT COALESCE(st.objectid, pv.object_id) AS objectid, COALESCE(st.dbid, tp.dbid) AS dbid) m
             OUTER APPLY (SELECT TOP (1) c.objtype, c.usecounts FROM sys.dm_exec_cached_plans c WHERE c.plan_handle = @handle) cp
             OUTER APPLY (SELECT MIN(q.creation_time) AS creation_time, MAX(q.last_execution_time) AS last_execution_time
                          FROM sys.dm_exec_query_stats q
@@ -621,9 +684,16 @@ public sealed partial class SchemaReader
         if (otherDatabase is not null)
             notes.Add($"This plan was compiled in database {otherDatabase}, not in the one this connection reads.");
         if (StatementIndexNote(summary) is { } index) notes.Add(index);
+        if (HasDispatcher(summary)) notes.Add(DispatcherNote);
         if (notes.Count > 0) result["notes"] = notes;
         return JsonSerializer.Serialize(result);
     }
+
+    /// <summary>Whether a statement the summary shows is a dispatcher, whose plans are its variants.</summary>
+    private static bool HasDispatcher(Dictionary<string, object?> summary) =>
+        summary.TryGetValue("statements", out var statements)
+        && statements is IEnumerable<Dictionary<string, object?>> shown
+        && shown.Any(s => s.TryGetValue("statement_type", out var type) && type as string == "MULTIPLE PLAN");
 
     /// <summary>What to do when a plan holds more statements than the summary shows in full, or null when it does not.</summary>
     private static string? StatementIndexNote(Dictionary<string, object?> summary) =>

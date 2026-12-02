@@ -549,11 +549,12 @@ public sealed class SqlTools
         "times (plan_generation_num), its last run, executions, total, average, maximum and last duration, CPU and " +
         "logical reads, physical reads, rows, degree of parallelism, memory grant and spills, the query and plan hashes, " +
         "the first 300 characters of the statement, and the plan_handle with the statement's offsets, which " +
-        "get_query_plan_summary takes. With object_name, the statements of that procedure, function or trigger, and its " +
-        "own totals. Use it when a query is slow and the Query Store is off, as it is by default before SQL Server 2022, " +
-        "or to see the plan in use now. The cache keeps no history: a plan evicted, recompiled or lost to a restart takes " +
-        "its figures with it, so where the Query Store is on use find_query_store_queries and get_query_store_history for " +
-        "what changed over days. Needs VIEW SERVER STATE (2022+: VIEW SERVER PERFORMANCE STATE).")]
+        "get_query_plan_summary takes. With object_name, the statements of that procedure, function or trigger, the " +
+        "variants SQL Server 2022+ keeps of a parameter-sensitive one included, and its own totals. Use it when a query " +
+        "is slow and the Query Store is off, as it is by default before SQL Server 2022, or to see the plan in use now. " +
+        "The cache keeps no history: a plan evicted, recompiled or lost to a restart takes its figures with it, so where " +
+        "the Query Store is on use find_query_store_queries and get_query_store_history for what changed over days. " +
+        "Needs VIEW SERVER STATE (2022+: VIEW SERVER PERFORMANCE STATE).")]
     public string find_cached_queries(
         [Description("Name of the database as registered in the configuration.")]
         string database,
@@ -580,16 +581,17 @@ public sealed class SqlTools
     [McpServerTool(Title = "Requests running now and who blocks them", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
         "Shows what runs in this database now: each request of a user session but this tool's own, with its status, " +
-        "command, start and elapsed time, CPU and reads, the current wait and the resource it waits on (with the table " +
-        "and index, where this database's catalog names them), the session blocking it, open transactions and when the " +
-        "oldest began, degree of parallelism, memory grant, the procedure and the current statement (300 characters), " +
-        "query_hash, and the plan_handle with the statement's offsets for get_query_plan_summary; plus each chain of " +
-        "blocking up to its head, the session that blocks without being blocked, which can be idle with a transaction " +
-        "left open, or in another database, with the last batch it sent. Use it when something is slow or stuck right " +
-        "now; for what ran before use find_cached_queries or the Query Store tools, such as find_query_store_queries. It " +
-        "shows other sessions' login, host name, program and SQL text, which can carry literal values. Needs VIEW SERVER " +
-        "STATE (2022+: VIEW SERVER PERFORMANCE STATE): without it SQL Server shows a login its own session alone, so the " +
-        "call fails, naming the GRANT, rather than report nothing running.")]
+        "command, start and elapsed time, CPU and reads, the current wait and the resource it waits on (for a parallel " +
+        "request, the blocked worker's), with the table and index where the catalog names them, the session blocking " +
+        "it, open transactions and when the oldest began, degree of parallelism, memory grant, the procedure and the " +
+        "current statement (300 characters), query_hash, and the plan_handle with the statement's offsets for " +
+        "get_query_plan_summary; plus each chain of blocking up to its head, the session that blocks without being " +
+        "blocked, which can be idle with a transaction left open, or in another database, with the last batch it sent. " +
+        "Use it when something is slow or stuck right now; for what ran before use find_cached_queries or the Query " +
+        "Store tools, such as find_query_store_queries. It shows other sessions' login, host name, program and SQL text, " +
+        "which can carry literal values. Needs VIEW SERVER STATE (2022+: VIEW SERVER PERFORMANCE STATE): without it SQL " +
+        "Server shows a login its own session alone, so the call fails, naming the GRANT, rather than report nothing " +
+        "running.")]
     public string get_active_requests(
         [Description("Name of the database as registered in the configuration.")]
         string database,

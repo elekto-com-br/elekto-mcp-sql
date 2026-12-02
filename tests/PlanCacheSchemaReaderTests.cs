@@ -11,9 +11,10 @@ namespace Elekto.Mcp.Sql.Tests;
 
 /// <summary>
 /// find_cached_queries and the plan_handle of get_query_plan_summary against a real plan cache: a parameterized
-/// query that runs three times, a procedure of two statements that runs twice, and a query sent from master that
-/// names this database's table, which belongs to master; then the logins without the server permission, with it
-/// denied, and with it.
+/// query that runs three times, a procedure of two statements that runs twice, procedures created WITH RECOMPILE,
+/// with OPTION (RECOMPILE), that only call another and that never ran, a query sent from master that names this
+/// database's table, which belongs to master, and from SQL Server 2022 a procedure whose statement runs as variants;
+/// then the logins without the server permission, with it denied, and with it.
 /// </summary>
 [TestFixture]
 public class PlanCacheSchemaReaderTests
@@ -54,6 +55,12 @@ public class PlanCacheSchemaReaderTests
             SELECT COUNT(*) AS CacheEveryRun FROM dbo.CacheProbe WHERE D = @d OPTION (RECOMPILE);
             """);
         for (var i = 0; i < 3; i++) Execute(conn, "EXEC dbo.CacheStatementRecompile @d = '2025-01-10';");
+
+        // A procedure that only calls another has its plan cached with no statement of its own; one never run has none.
+        Execute(conn, "CREATE PROCEDURE dbo.CacheInner AS SELECT COUNT(*) AS CacheInnerCount FROM dbo.CacheProbe;");
+        Execute(conn, "CREATE PROCEDURE dbo.CacheWrapper AS EXEC dbo.CacheInner;");
+        Execute(conn, "CREATE PROCEDURE dbo.CacheNeverRun AS SELECT COUNT(*) AS CacheNeverRunCount FROM dbo.CacheProbe;");
+        Execute(conn, "EXEC dbo.CacheWrapper;");
 
         for (var i = 0; i < 3; i++) Run(conn, $"SELECT COUNT(*) AS {Marker} FROM dbo.CacheProbe WHERE D = @d");
         Execute(conn, "EXEC dbo.CacheProc @d = '2025-01-10';");
@@ -143,7 +150,100 @@ public class PlanCacheSchemaReaderTests
         {
             Assert.That(result.GetProperty("query_count").GetInt32(), Is.EqualTo(0));
             Assert.That(notes, Has.Some.Contains("dbo.CacheRecompiled is created WITH RECOMPILE"));
-            Assert.That(notes, Has.None.Contains("Nothing of it is in the plan cache now"));
+            Assert.That(notes, Has.None.Contains("Nothing of"));
+            Assert.That(notes, Has.None.Contains("has its plan in the cache"));
+        });
+    }
+
+    [Test]
+    public void Find_AProcedureThatOnlyCallsAnother_HasItsPlanCached_WithNoStatementOfItsOwn()
+    {
+        var result = Find(null, "CacheWrapper", "dbo");
+        var notes = result.GetProperty("notes").EnumerateArray().Select(n => n.GetString()).ToList();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.GetProperty("query_count").GetInt32(), Is.EqualTo(0));
+            Assert.That(result.GetProperty("module_stats").EnumerateArray().Single().GetProperty("executions").GetInt64(), Is.EqualTo(1));
+            Assert.That(notes, Has.Some.Contains("dbo.CacheWrapper has its plan in the cache, as module_stats shows"));
+            Assert.That(notes, Has.None.Contains("Nothing of"));
+        });
+    }
+
+    [Test]
+    public void Find_AProcedureThatNeverRan_SaysNothingOfItIsCached()
+    {
+        var result = Find(null, "CacheNeverRun", "dbo");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.GetProperty("query_count").GetInt32(), Is.EqualTo(0));
+            Assert.That(result.GetProperty("module_stats").GetArrayLength(), Is.EqualTo(0));
+            Assert.That(result.GetProperty("notes").EnumerateArray().Select(n => n.GetString()),
+                Has.Some.Contains("Nothing of dbo.CacheNeverRun is in the plan cache now"));
+        });
+    }
+
+    /// <remarks>
+    /// From SQL Server 2022, at compatibility level 160, a statement filtering on a skewed column can run as variants,
+    /// each cached as a prepared statement of its own whose text names the procedure only in its PLAN PER VALUE hint,
+    /// while the procedure's plan keeps the dispatcher alone. SQL Server 2025 made variants of this one with 120,000 rows,
+    /// and none with 60,000.
+    /// </remarks>
+    [Test]
+    public void Find_ByProcedure_ListsTheVariantsOfAParameterSensitiveStatement()
+    {
+        using var conn = new SqlConnection(_db.ConnectionString);
+        conn.Open();
+        using (var level = conn.CreateCommand())
+        {
+            level.CommandText = "SELECT compatibility_level FROM sys.databases WHERE name = DB_NAME();";
+            if (Convert.ToInt32(level.ExecuteScalar()) < 160)
+                Assert.Ignore("Parameter sensitive plan optimization came with SQL Server 2022, at compatibility level 160.");
+        }
+
+        Execute(conn, "CREATE TABLE dbo.CacheSkewed (Id INT IDENTITY NOT NULL CONSTRAINT PK_CacheSkewed PRIMARY KEY, K INT NOT NULL, V INT NOT NULL);");
+        Execute(conn, """
+            INSERT INTO dbo.CacheSkewed (K, V)
+            SELECT CASE WHEN n <= 119900 THEN 1 ELSE n END, n % 7
+            FROM (SELECT TOP (120000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n
+                  FROM sys.all_objects a CROSS JOIN sys.all_objects b) numbers;
+            """);
+        Execute(conn, "CREATE INDEX IX_CacheSkewed_K ON dbo.CacheSkewed (K);");
+        Execute(conn, "CREATE PROCEDURE dbo.CacheSensitive @k INT AS SELECT COUNT(*) AS CacheSensitiveCount, MAX(V) AS CacheSensitiveMax FROM dbo.CacheSkewed WHERE K = @k;");
+        foreach (var k in new[] { 1, 120000, 1 }) Execute(conn, $"EXEC dbo.CacheSensitive @k = {k};");
+
+        // Asked from master, so that the question is not cached among this database's statements.
+        using (var master = new SqlConnection(_db.ConnectionStringFor("master")))
+        using (var variants = master.CreateCommand())
+        {
+            master.Open();
+            variants.CommandText = $"""
+                SELECT COUNT(*)
+                FROM sys.dm_exec_query_stats qs CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) st
+                WHERE st.text LIKE N'%PLAN PER VALUE(ObjectID = '
+                                   + CONVERT(nvarchar(11), OBJECT_ID(N'[{TestDatabase.DatabaseName}].dbo.CacheSensitive')) + N',%';
+                """;
+            if ((int)variants.ExecuteScalar()! == 0)
+                Assert.Ignore("SQL Server kept no variant of the statement; parameter sensitive plan optimization may be off here.");
+        }
+
+        var result = Find(null, "CacheSensitive", "dbo");
+        var statements = result.GetProperty("queries").EnumerateArray().ToList();
+        var module = result.GetProperty("module_stats").EnumerateArray().Single();
+        var dispatcher = Parse(Owner.GetQueryPlanSummary(0, module.GetProperty("plan_handle").GetString(), 0, -1, 0, 40));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(statements, Is.Not.Empty);
+            Assert.That(statements.Select(s => s.GetProperty("object").GetString()).Distinct(), Is.EqualTo(new[] { "dbo.CacheSensitive" }));
+            Assert.That(statements.All(s => s.TryGetProperty("query_variant_id", out _)), Is.True);
+            Assert.That(statements.Sum(s => s.GetProperty("executions").GetInt64()), Is.EqualTo(3), "the variants share the runs");
+            Assert.That(module.GetProperty("executions").GetInt64(), Is.EqualTo(3));
+            Assert.That(result.GetProperty("notes").EnumerateArray().Select(n => n.GetString()),
+                Has.Some.Contains("A statement with query_variant_id is a variant"));
+            Assert.That(dispatcher.GetProperty("statements")[0].GetProperty("statement_type").GetString(), Is.EqualTo("MULTIPLE PLAN"));
+            Assert.That(dispatcher.GetProperty("notes").EnumerateArray().Select(n => n.GetString()), Has.Some.Contains("is a dispatcher"));
         });
     }
 
