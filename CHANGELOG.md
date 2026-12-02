@@ -3,6 +3,58 @@
 What changed in each version of Elekto.Mcp.Sql, the newest first. Each section is also the text of
 that version's [GitHub Release](https://github.com/elekto-com-br/elekto-mcp-sql/releases).
 
+## 2.6.0 - 2026-12-02
+
+Two new tools, 30 in all, complete the set for slow queries and changed plans that began in 2.4.0:
+`find_cached_queries` reads the plan cache, the record left where the Query Store is off, as it is
+by default before SQL Server 2022, and `get_active_requests` shows what runs now and who blocks it.
+`get_query_plan_summary` now summarizes a plan from either source. No field is removed or renamed:
+some results gain fields.
+
+| New tool | What it answers |
+| -------- | --------------- |
+| `find_cached_queries` | This database's statements in the plan cache, with what their runs cost since each plan was cached: when the plan was compiled and how many times, the last run, executions, duration, CPU and reads (total, average, maximum and last), rows, DOP, memory grant and spills, the query and plan hashes, the first 300 characters of the statement, and its plan handle for `get_query_plan_summary`; by text, or by the procedure, function or trigger that runs it, with the module's own totals |
+| `get_active_requests` | The requests running in the database now, each with its wait and the resource it waits on, named down to the table and index where the catalog names them; the session blocking it, open transactions, DOP, memory grant and the current statement; and each blocking chain up to its head, even an idle session holding a transaction open from another database |
+
+The README gains a section,
+[Investigating slow queries and changed plans](https://github.com/elekto-com-br/elekto-mcp-sql#investigating-slow-queries-and-changed-plans),
+that says which tool answers which question, what each needs beyond reading, why we recommend
+pairing this server with the [Microsoft Learn MCP Server](https://learn.microsoft.com/training/support/mcp),
+and what the tools do not promise: they are offered in the hope that they are useful, and the
+decisions taken from them, with their consequences, belong to whoever takes them.
+
+These tools need permissions beyond those of a login that only reads data and definitions. Without
+them a tool fails, saying which `GRANT` adds the permission or that a `DENY` refuses it, and
+`check_permissions` writes the script for the login and the server version:
+
+| Permission | Tools |
+| ---------- | ----- |
+| `VIEW DATABASE STATE` in the database (2022+: `VIEW DATABASE PERFORMANCE STATE`) | The Query Store tools, since 2.4.0 |
+| `VIEW SERVER STATE` (2022+: `VIEW SERVER PERFORMANCE STATE`), which implies the one above | `find_cached_queries`, `get_active_requests` and `get_query_plan_summary` with a `plan_handle`, new in 2.6.0; the unused and missing indexes of `get_index_health` |
+| `SHOWPLAN` in the database | `get_estimated_plan`, since 2.5.0 |
+
+Without `VIEW SERVER STATE` SQL Server shows a login its own session alone, without an error, so
+`get_active_requests` checks the permission first and fails, rather than report that nothing runs.
+With it, `get_active_requests` shows the login, host name, program and SQL text of other sessions on
+the server, and `find_cached_queries` the text of every statement cached for the database, whoever
+ran it; query text can carry the literal values it ran with. The README's privacy warning says so.
+
+`find_cached_queries` counts a statement under the database its batch was compiled in, so ad hoc and
+prepared statements are found too. A procedure created `WITH RECOMPILE` is never cached, and the
+answer says so: the Query Store is then the only record of its plans. A statement compiled at every
+run (`OPTION (RECOMPILE)`) is marked, since the cache keeps its last run alone, and the variants of a
+parameter sensitive statement (SQL Server 2022 and later) count under their module. The queries
+these tools send are left out of what they list. Where a schema change holds a lock on the catalog,
+the new tools give up on it after two seconds, leaving a name unread or saying why, instead of waiting
+for the command timeout.
+
+| Change in an existing tool | Why |
+| -------------------------- | --- |
+| `get_query_plan_summary` takes a `plan_handle`, with the offsets of one statement, as `find_cached_queries` and `get_active_requests` return them, as an alternative to `plan_id`, which becomes optional; a plan no longer cached, offsets that match no statement and a handle SQL Server rejects each fail saying what to do | A plan in the plan cache has no `plan_id` |
+| `get_query_plan_summary` takes `statement`, the number of one statement to return alone, as `get_estimated_plan` does | A plan in the cache can hold a whole batch or procedure |
+| `check_permissions` gains a `plan_cache_and_activity` area | For the two new tools and `get_query_plan_summary` with a `plan_handle` |
+| `check_permissions` names a server `DENY` of `VIEW SERVER STATE`, or of `ALTER SERVER STATE`, which covers it, in its `index_usage` and `query_store` areas, and suggests no `GRANT` for them | No `GRANT` lifts a `DENY`, and a server `DENY` of `VIEW SERVER STATE` also refuses `VIEW DATABASE STATE` in every database, whatever is granted there |
+
 ## 2.5.0 - 2026-12-01
 
 A new tool, `get_estimated_plan`, 28 in all, and a fix for 2.4.0, whose Query Store tools failed on

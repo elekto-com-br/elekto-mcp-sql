@@ -93,6 +93,84 @@ with no warranties of any kind.
 | `generate_dependency_dot`  | Graphviz DOT dependency graph with node metadata (`node_kind`) |
 | `query_table`              | SELECT from a table or view with filtering, grouping, secure aggregates, sorting, sampling and pagination |
 
+## Investigating slow queries and changed plans
+
+Since 2.4.0 the server has a set of tools for when a query got slow or its plan changed. They read
+what SQL Server already keeps: the Query Store, the plan cache, the requests running now,
+statistics and settings. None of them runs the query or changes data or schema, though compiling
+an estimated plan can create and update statistics (see [Limits and Security](#limits-and-security)).
+
+| Question | Tools |
+| -------- | ----- |
+| Which queries got slower or heavier, or changed plan? | `list_query_store_regressions`, then `get_query_store_history` for one of them: its plans and, per plan and per day or hour, its executions, durations, CPU, reads, DOP and waits |
+| Where are the statements of a procedure, or of a text? | `find_query_store_queries`; where the Query Store is off, as it is by default before SQL Server 2022, `find_cached_queries`, which reads the plan cache |
+| Why did it get this plan? | `get_query_plan_summary`, for a plan from either source: the parameter values it was compiled for, the statistics it used, warnings, missing indexes and the costliest operators |
+| What was the optimizer told? | `get_table_statistics` (last update, sample, modifications, histogram, density) and `get_optimizer_settings` (compatibility level, cardinality estimator, scoped configurations, parallelism, trace flags) |
+| Which plan would it get now, for these values? | `get_estimated_plan`, which compiles a procedure, or one SELECT, without running it |
+| What runs now, and who blocks it? | `get_active_requests`, with each request's wait and each blocking chain up to its head |
+| Which indexes are unused, duplicated or missing? | `get_index_health` |
+
+### They need more than reading
+
+The login of [Recommended permissions](#recommended-permissions) reads everything else with
+`db_datareader` and `VIEW DEFINITION`. These tools need more:
+
+| Permission | Tools |
+| ---------- | ----- |
+| `VIEW DATABASE STATE` in the database (2022+: `VIEW DATABASE PERFORMANCE STATE`) | The Query Store tools: `list_query_store_regressions`, `find_query_store_queries`, `get_query_store_history` and `get_query_plan_summary` with a `plan_id` |
+| `VIEW SERVER STATE` (2022+: `VIEW SERVER PERFORMANCE STATE`), which implies the one above | `find_cached_queries`, `get_active_requests`, `get_query_plan_summary` with a `plan_handle`, and the unused and missing indexes of `get_index_health` |
+| `SHOWPLAN` in the database | `get_estimated_plan`, which also needs `EXECUTE` on a procedure it compiles, or `SELECT` on what a query reads |
+
+Without one of them the tools that need it fail, saying which `GRANT` adds it or that a `DENY`
+refuses it, and `check_permissions` writes the script for that login and that server version.
+`VIEW SERVER STATE` lets the login see every session on the server, with its login, host name and
+SQL text: read the privacy warning at the top of this page before granting it.
+
+### Pair it with the Microsoft Learn MCP Server
+
+These tools show what SQL Server did: the plans, statistics, waits and settings. What those mean,
+and what can be done about them, is in Microsoft's documentation: wait types, showplan operators
+and warnings, cardinality estimator versions, trace flags, Query Store hints, and how each of
+them differs from one version of SQL Server to the next. An agent that can read that documentation
+works from it, instead of from what it remembers, which may be outdated or wrong for your version.
+So we recommend running this server alongside the
+[Microsoft Learn MCP Server](https://learn.microsoft.com/training/support/mcp), Microsoft's own,
+free and with no sign-in, at `https://learn.microsoft.com/api/mcp`. In Claude Code:
+
+```powershell
+claude mcp add --transport http microsoft-learn https://learn.microsoft.com/api/mcp
+```
+
+In `.mcp.json`:
+
+```json
+{
+  "servers": {
+    "microsoft-learn": {
+      "type": "http",
+      "url": "https://learn.microsoft.com/api/mcp"
+    }
+  }
+}
+```
+
+It reads public documentation only, but what the agent searches for there goes to Microsoft, under
+the [Microsoft Learn Terms of Use](https://learn.microsoft.com/legal/termsofuse), and a search can
+carry names or text from your database: the privacy warning applies to it as well.
+
+### Caveat emptor
+
+This server is offered in the hope that it will be useful, and we work to make what it reports
+correct, but nothing in it is guaranteed: *caveat emptor*. A summary leaves things out, the plan
+cache and the Query Store hold only what they kept, an estimated plan is not necessarily the one
+that will run, and an agent can misread any of it, however sure it sounds. Try a change (an index,
+a statistics update, a hint, a forced plan, a setting) where it is safe to, and measure it there,
+before it reaches production.
+
+Whether to use this tool, and whether to act on what it shows or on what an agent concludes from
+it, are decisions of whoever makes them, and so are all their consequences, good and bad. The
+[license](https://github.com/elekto-com-br/elekto-mcp-sql/blob/main/LICENSE) says the same: the software comes without any warranty.
+
 ## Release history
 
 What changed in each version is in [CHANGELOG.md](https://github.com/elekto-com-br/elekto-mcp-sql/blob/main/CHANGELOG.md), and each
