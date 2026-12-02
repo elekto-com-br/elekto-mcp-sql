@@ -3,6 +3,15 @@
 What changed in each version of Elekto.Mcp.Sql, the newest first. Each section is also the text of
 that version's [GitHub Release](https://github.com/elekto-com-br/elekto-mcp-sql/releases).
 
+## 2.6.1 - 2026-12-02
+
+Packaging only: no tool changed. nuget.org renders the images of a package's README only from the
+hosts it trusts, and leaves a relative link pointing nowhere, so the 2.6.0 page there showed the
+Glama badge as a broken image, and its links to `sample-connections.json` and `src/.mcp/server.json`
+led nowhere. The package now carries a copy of the README without that badge, with those links
+pointing to the files on GitHub at the release tag; the README on GitHub keeps the badge. The README
+also names SQL Server 2025 among the versions tested.
+
 ## 2.6.0 - 2026-12-02
 
 Two new tools, 30 in all, complete the set for slow queries and changed plans that began in 2.4.0:
