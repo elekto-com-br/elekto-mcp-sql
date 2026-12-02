@@ -23,7 +23,7 @@ LF everywhere (`.gitattributes`: `* text=auto eol=lf`). Never introduce CRLF.
 - `src/Configuration/`: where connections come from (`ConnectionConfig`), the registry that lets
   the server start without any (`ConnectionRegistry`), and the guidance returned when none is
   configured (`SetupGuide`).
-- `src/Tools/SqlTools.cs`: the 28 MCP tools. `ToolResponse` turns failures into `ok: false`
+- `src/Tools/SqlTools.cs`: the 30 MCP tools. `ToolResponse` turns failures into `ok: false`
   content; `ServerInstructions` is what clients show the model on connecting.
 - `src/Data/`: `SchemaReader` holds all SQL; every query is read-only, and `get_estimated_plan`
   only compiles, under `SET SHOWPLAN_XML ON` (`SchemaReader.EstimatedPlan.cs`). `ClauseValidator`
@@ -32,7 +32,9 @@ LF everywhere (`.gitattributes`: `* text=auto eol=lf`). Never introduce CRLF.
   `parameters` as literal values; any new free-text SQL must go through it, and through the check
   that asks SQL Server, on the connection, whether it reads any name in it as a refused function.
   Under SHOWPLAN a SELECT returns its plan, not its rows, so every check that reads runs before it is
-  turned on.
+  turned on. The plan cache and live activity tools (`SchemaReader.PlanCache.cs`,
+  `SchemaReader.ActiveRequests.cs`) check VIEW SERVER STATE before reading: without it the session
+  DMVs show only the caller's own session, without an error.
 - `src/.mcp/server.json`: MCP manifest packed into the NuGet package; `$version$` is replaced at
   pack time, so it needs no edit for a release.
 

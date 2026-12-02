@@ -163,11 +163,7 @@ public sealed partial class SchemaReader
         string? procedure, string? schema, string? parameters, string? query, int statement, int maxOperators)
     {
         CheckRange(maxOperators, 1, 200, "max_operators", 40);
-        if (statement < 0)
-            throw new ToolInputException(
-                $"'statement' is the number of one statement, from 1; {statement} was given.",
-                "Omit it, or pass 0, for every statement.",
-                new { statement = 0 });
+        CheckStatementNumber(statement);
 
         if ((procedure is null) == (query is null))
             throw new ToolInputException(
@@ -305,10 +301,7 @@ public sealed partial class SchemaReader
         var shown = summary["statements"] as List<Dictionary<string, object?>> ?? [];
         var notes = new List<string>();
         if (fromCache) notes.Add(PlanFromCacheNote);
-        if (summary["statements_truncated"] is true)
-            notes.Add($"The plan holds {summary["statement_count"]} statements: 'statements' shows the "
-                      + $"{ShowplanSummary.MaxStatements} costliest, in the order they run, and 'statement_index' lists every "
-                      + "one. Pass a statement_number as 'statement' for that statement alone.");
+        if (StatementIndexNote(summary) is { } index) notes.Add(index);
         if (shown.Any(s => s.ContainsKey("temporary_tables"))) notes.Add(TemporaryTablesNote);
         if (shown.Any(s => s.ContainsKey("called_procedure"))) notes.Add(CalledProcedureNote);
         if (changed.Count > 0) notes.Add(StatisticsChangedNote);

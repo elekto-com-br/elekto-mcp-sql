@@ -115,7 +115,7 @@ public sealed partial class SchemaReader
         // The same holds for VIEW DATABASE PERFORMANCE STATE and VIEW DATABASE STATE, and both count
         // a permission implied from the server, so VIEW SERVER STATE answers yes for the database too.
         // The database name goes quoted: unquoted, a name with a dot in it answers 0 even for sysadmin.
-        using var cmd = CreateCommand(conn, """
+        using var cmd = CreateDiagnosticCommand(conn, """
             SELECT
                 CAST(HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), 'DATABASE', 'VIEW DEFINITION') AS bit),
                 CAST(HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), 'DATABASE', 'SELECT') AS bit),
@@ -224,14 +224,17 @@ public sealed partial class SchemaReader
 
         var deniedQueryStoreViews = probe.ReadDatabaseState ? DeniedQueryStoreViews(conn) : [];
         var showplan = ReadShowplanAccess(conn);
+        var serverState = ReadServerStateAccess(conn);
         var needs = new GrantNeeds(
             ViewDefinition: !probe.ViewDefinition,
             SelectOnDatabase: !probe.SelectOnDatabase,
             SqlDependencies: !probe.ReadSqlDependencies,
-            ServerState: !probe.ReadServerState,
+            // A DENY of it, which the plan_cache_and_activity area names, no GRANT lifts.
+            ServerState: !probe.ReadServerState && !serverState.Denied,
             // Holding the server permission, the login can lack the database one only through a DENY, which no
-            // GRANT lifts; the query_store area says so instead.
-            DatabaseState: !probe.ReadDatabaseState && !probe.ReadServerState,
+            // GRANT lifts; the query_store area says so instead. A DENY of the server one refuses the database one in
+            // every database too, whatever is granted there (measured on SQL Server 2025).
+            DatabaseState: !probe.ReadDatabaseState && !probe.ReadServerState && !serverState.Denied,
             // Likewise a DENY of SHOWPLAN, which the estimated_plan area names.
             ShowPlan: !showplan.Granted && !showplan.Denied);
 
@@ -266,7 +269,7 @@ public sealed partial class SchemaReader
         if (!probe.ViewDefinition)
             result["schema_view_definition"] = ReadSchemaViewDefinition(conn);
 
-        result["tools"] = DescribeTools(probe, user, login, deniedQueryStoreViews, showplan);
+        result["tools"] = DescribeTools(probe, user, login, deniedQueryStoreViews, showplan, serverState);
         result["grant_script"] = BuildGrantScript(database, user, login, probe.ProductMajorVersion, needs);
         if (windowsGroups.Count > 0)
             result["grant_note"] =
@@ -297,9 +300,12 @@ public sealed partial class SchemaReader
     }
 
     private static List<object> DescribeTools(
-        AccessProbe probe, string user, string login, List<string> deniedQueryStoreViews, ShowplanAccess showplan)
+        AccessProbe probe, string user, string login, List<string> deniedQueryStoreViews, ShowplanAccess showplan,
+        ServerStateAccess serverState)
     {
         var u = QuoteName(user);
+        var serverPermission = ServerStatePermission(probe.ProductMajorVersion);
+        var serverStateDenied = !probe.ReadServerState && serverState.Denied;
         var tools = new List<object>
         {
             new
@@ -358,15 +364,61 @@ public sealed partial class SchemaReader
                 status = probe.ReadServerState ? "complete" : "partial",
                 effect = probe.ReadServerState ? null
                     : "get_index_health returns duplicate_indexes only; the sections that read DMVs come back unavailable.",
-                missing = probe.ReadServerState ? null : ServerStatePermission(probe.ProductMajorVersion) + " on the server",
-                grant = probe.ReadServerState ? null
-                    : $"USE master; GRANT {ServerStatePermission(probe.ProductMajorVersion)} TO {QuoteName(login)};"
+                missing = probe.ReadServerState ? null
+                    : serverStateDenied ? serverPermission + " on the server (denied)"
+                    : serverPermission + " on the server",
+                grant = probe.ReadServerState || serverStateDenied ? null
+                    : $"USE master; GRANT {serverPermission} TO {QuoteName(login)};"
             },
-            DescribeQueryStore(probe, u, deniedQueryStoreViews),
+            DescribeQueryStore(probe, u, deniedQueryStoreViews, serverState),
+            DescribePlanCacheAndActivity(probe, serverState, login, u),
             DescribeEstimatedPlan(showplan, u)
         };
         return tools;
     }
+
+    /// <summary>
+    /// The plan_cache_and_activity area. The server permission decides it: without it the plan cache DMVs fail, and the
+    /// request and session DMVs show the login its own session alone, so both tools fail rather than answer short. A
+    /// DENY of it is named, since no GRANT lifts one. With it, but without VIEW DEFINITION, the tools work and cannot
+    /// name most modules.
+    /// </summary>
+    private static object DescribePlanCacheAndActivity(AccessProbe probe, ServerStateAccess serverState, string login, string u)
+    {
+        const string Note =
+            "With it, get_active_requests shows the login, host name, program and SQL text of other sessions, which can "
+            + "carry literal values.";
+
+        var permission = ServerStatePermission(probe.ProductMajorVersion);
+        var (status, effect, missing, grant) =
+            probe.ReadServerState && probe.ViewDefinition
+                ? ("complete", (string?)null, (string?)null, (string?)null)
+            : probe.ReadServerState
+                ? ("partial",
+                   "The tools work, but SQL Server hides the name of every procedure, function and trigger the login holds "
+                   + "no permission on: such a module shows by its object_id alone, and find_cached_queries cannot find it "
+                   + "by object_name.",
+                   "VIEW DEFINITION on the database",
+                   $"GRANT VIEW DEFINITION TO {u};")
+            : serverState.Denied
+                ? ("unavailable",
+                   $"find_cached_queries, get_active_requests and get_query_plan_summary with a plan_handle fail: {permission} "
+                   + $"is denied on the server to {string.Join(", ", serverState.DeniedTo.Select(QuoteName))}, and no GRANT "
+                   + "lifts a DENY: a server administrator has to revoke it.",
+                   permission + " on the server (denied)",
+                   null)
+                : ("unavailable",
+                   "find_cached_queries, get_active_requests and get_query_plan_summary with a plan_handle fail, saying which "
+                   + "GRANT adds the permission: SQL Server refuses the plan cache, and shows the login its own session "
+                   + "alone, without an error.",
+                   permission + " on the server" + (probe.ProductMajorVersion >= 16 ? " (VIEW SERVER STATE implies it)" : ""),
+                   $"USE master; GRANT {permission} TO {QuoteName(login)};");
+
+        return new { area = "plan_cache_and_activity", tools = PlanCacheTools, status, effect, missing, grant, note = Note };
+    }
+
+    private static readonly string[] PlanCacheTools =
+        ["find_cached_queries", "get_active_requests", "get_query_plan_summary (plan_handle)"];
 
     /// <summary>
     /// The estimated_plan area. SHOWPLAN on the database decides it; a DENY of it is named, since no GRANT lifts one.
@@ -405,10 +457,11 @@ public sealed partial class SchemaReader
     private static readonly string[] EstimatedPlanTools = ["get_estimated_plan"];
 
     /// <summary>
-    /// The query_store area. The tools fail without the database permission, or when SELECT on one of the views was
-    /// denied or revoked; without VIEW DEFINITION they work but cannot name most modules.
+    /// The query_store area. The tools fail without the database permission, which a DENY of the server one also takes
+    /// away in every database, or when SELECT on one of the views was denied or revoked; without VIEW DEFINITION they
+    /// work but cannot name most modules.
     /// </summary>
-    private static object DescribeQueryStore(AccessProbe probe, string u, List<string> deniedViews)
+    private static object DescribeQueryStore(AccessProbe probe, string u, List<string> deniedViews, ServerStateAccess serverState)
     {
         var permission = DatabaseStatePermission(probe.ProductMajorVersion);
         var views = string.Join(", ", deniedViews.Select(v => "sys." + v));
@@ -419,6 +472,14 @@ public sealed partial class SchemaReader
                    + $"server, which implies {permission}, so a DENY in this database takes it away, and no GRANT lifts "
                    + "a DENY: the database owner has to revoke it.",
                    $"{permission} on the database (denied)",
+                   (string?)null)
+            : !probe.ReadDatabaseState && serverState.Denied
+                ? ("unavailable",
+                   $"The Query Store tools fail: {serverState.Permission} is denied on the server to "
+                   + $"{string.Join(", ", serverState.DeniedTo.Select(QuoteName))}, which refuses {permission} in every "
+                   + "database as well, whatever is granted there, and no GRANT lifts a DENY: a server administrator has "
+                   + "to revoke it.",
+                   $"{permission} on the database (denied on the server)",
                    (string?)null)
             : !probe.ReadDatabaseState
                 ? ("unavailable",
@@ -446,7 +507,7 @@ public sealed partial class SchemaReader
 
     private static readonly string[] QueryStoreTools =
     [
-        "list_query_store_regressions", "find_query_store_queries", "get_query_store_history", "get_query_plan_summary"
+        "list_query_store_regressions", "find_query_store_queries", "get_query_store_history", "get_query_plan_summary (plan_id)"
     ];
 
     /// <summary>Which permissions <see cref="BuildGrantScript"/> should grant.</summary>

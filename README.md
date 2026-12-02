@@ -28,6 +28,12 @@ happens:
    (Microsoft, Anthropic, OpenAI, etc.), subject to their respective terms of service
    and privacy policies.
 
+The diagnostic tools read beyond your own queries. With `VIEW SERVER STATE`,
+`get_active_requests` returns the login, host name, program and SQL text of other sessions on
+the server, and `find_cached_queries` the text of every statement cached for the database,
+whoever ran it; query text and plans can carry the literal values and parameter values they
+were run or compiled with.
+
 Before connecting this server to any database, carefully consider:
 
 - What data could be read? Does it include PII, financial records, trade secrets,
@@ -79,7 +85,9 @@ with no warranties of any kind.
 | `list_query_store_regressions` | Queries that got slower or heavier, vary the most or changed plan, comparing a recent window with the days before it, from the Query Store |
 | `find_query_store_queries` | Query Store queries by part of their text or by the procedure, function or trigger that runs them, with their totals in a window |
 | `get_query_store_history`  | One query's Query Store history: SET options, up to 20 plans with their compile times, per plan and per day, hour or interval its executions, durations, CPU, reads and DOP, and each plan's waits by category over the window |
-| `get_query_plan_summary`   | A Query Store plan summarized: compiled parameter values, statistics used, warnings, missing indexes and the costliest operators as a compact tree |
+| `find_cached_queries`      | This database's statements in SQL Server's plan cache, with their figures since each plan was cached (duration, CPU, reads, rows, DOP, memory grant, spills, recompilations) and the plan handle `get_query_plan_summary` takes; the source left where the Query Store is off |
+| `get_active_requests`      | What runs in the database now: each request with its wait and the resource waited on, the session blocking it and its current statement, and each blocking chain up to its head, even an idle session holding a transaction open from another database; shows other sessions' logins, host names and SQL text (see the warning above) |
+| `get_query_plan_summary`   | A Query Store plan, or a plan in the plan cache, summarized: compiled parameter values, statistics used, warnings, missing indexes and the costliest operators as a compact tree |
 | `get_estimated_plan`       | The plan SQL Server would compile now for a stored procedure, given values for its parameters, or for one SELECT, summarized as a Query Store plan is; nothing runs, though compiling can create and update statistics (see [Limits and Security](#limits-and-security)) |
 | `compare_schemas`          | Compares table/column structure between two configured databases |
 | `generate_dependency_dot`  | Graphviz DOT dependency graph with node metadata (`node_kind`) |
@@ -722,7 +730,8 @@ GRANT VIEW DEFINITION TO [mcp_reader];             -- procedures, functions, vie
 GRANT SHOWPLAN TO [mcp_reader];                    -- get_estimated_plan
 
 USE master;
-GRANT VIEW SERVER STATE TO [mcp_reader];           -- get_index_health: unused and missing indexes; the Query Store tools
+GRANT VIEW SERVER STATE TO [mcp_reader];           -- get_index_health: unused and missing indexes; the Query Store tools;
+                                                   -- find_cached_queries, get_active_requests
 ```
 
 `VIEW SERVER STATE` implies `VIEW DATABASE STATE` in every database, which is all the Query Store
@@ -734,7 +743,8 @@ GRANT VIEW DATABASE STATE TO [mcp_reader];         -- the Query Store tools
 ```
 
 On SQL Server 2022 and later both can be narrowed to the performance half that the tools actually
-need. The server one covers `get_index_health` and the Query Store tools:
+need. The server one covers `get_index_health`, the Query Store tools, `find_cached_queries` and
+`get_active_requests`:
 
 ```sql
 USE master;
@@ -762,7 +772,7 @@ a procedure's statements one at a time as queries, which needs `SELECT` alone.
 | ---------- | ---------- |
 | `db_datareader` (SELECT on the database) | Tables and views the login holds no grant on are left out; `query_table` fails on them and `get_table_statistics` cannot read their statistics. If the login is not in `db_datareader`, `sys.sql_expression_dependencies` also needs `GRANT SELECT ON sys.sql_expression_dependencies` |
 | `VIEW DEFINITION` on the database | Procedures and functions are left out, view and module text is hidden, dependencies are incomplete |
-| `VIEW SERVER STATE` (2022+: `VIEW SERVER PERFORMANCE STATE`) | `get_index_health` returns the duplicate indexes only |
+| `VIEW SERVER STATE` (2022+: `VIEW SERVER PERFORMANCE STATE`) | `get_index_health` returns the duplicate indexes only; `find_cached_queries`, `get_active_requests` and `get_query_plan_summary` with a `plan_handle` fail, saying which `GRANT` adds it, or that a `DENY` refuses it. Without it SQL Server shows a login its own session alone, so `get_active_requests` fails rather than report nothing running |
 | `VIEW DATABASE STATE` (2022+: `VIEW DATABASE PERFORMANCE STATE`), or `VIEW SERVER STATE` | The Query Store tools fail, saying which `GRANT` adds it |
 | `SHOWPLAN` on the database (`ALTER TRACE` on the server implies it) | `get_estimated_plan` fails, saying which `GRANT` adds it, or that a `DENY` refuses it |
 

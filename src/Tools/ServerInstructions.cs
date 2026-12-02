@@ -18,7 +18,9 @@ internal static class ServerInstructions
         "tools for their structure and code; get_table_usage and get_dependency_graph for impact " +
         "analysis; query_table and get_data_profile to read data. When a query is slow or its plan changed, " +
         "list_query_store_regressions, find_query_store_queries, get_query_store_history and " +
-        "get_query_plan_summary read the Query Store's history of queries and plans, get_table_statistics " +
+        "get_query_plan_summary read the Query Store's history of queries and plans; find_cached_queries reads " +
+        "SQL Server's plan cache, the source left where the Query Store is off, as it is by default before SQL " +
+        "Server 2022; and get_active_requests shows what runs now and who blocks it. get_table_statistics " +
         "and get_optimizer_settings show what the optimizer was told, and get_estimated_plan compiles a " +
         "procedure for given values, or a SELECT, to show the plan it would get now. SQL Server leaves out, without any " +
         "error, objects the login has no permission on, so when a result looks short call " +

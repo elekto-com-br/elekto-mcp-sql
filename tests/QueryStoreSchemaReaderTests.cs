@@ -96,7 +96,7 @@ public class QueryStoreSchemaReaderTests
         foreach (var plan in History().GetProperty("plans").EnumerateArray())
         {
             var id = plan.GetProperty("plan_id").GetInt64();
-            var operators = Parse(Owner.GetQueryPlanSummary(id, 40)).GetProperty("statements")[0].GetProperty("operators");
+            var operators = Parse(Owner.GetQueryPlanSummary(id, null, 0, -1, 0, 40)).GetProperty("statements")[0].GetProperty("operators");
             if (operators.EnumerateArray().Any(o => o.GetProperty("physical_op").GetString() == physicalOp)) return id;
         }
         Assert.Fail($"No plan of the probe query has a {physicalOp}.");
@@ -333,7 +333,7 @@ public class QueryStoreSchemaReaderTests
     [Test]
     public void PlanSummary_OfTheCoveredPlan_ShowsTheSeekAndTheCompiledValue()
     {
-        var statement = Parse(Owner.GetQueryPlanSummary(PlanWithOperator("Index Seek"), 40)).GetProperty("statements")[0];
+        var statement = Parse(Owner.GetQueryPlanSummary(PlanWithOperator("Index Seek"), null, 0, -1, 0, 40)).GetProperty("statements")[0];
         var seek = statement.GetProperty("operators").EnumerateArray()
             .Single(o => o.GetProperty("physical_op").GetString() == "Index Seek");
 
@@ -350,7 +350,7 @@ public class QueryStoreSchemaReaderTests
     [Test]
     public void PlanSummary_OfTheFirstPlan_ShowsTheScanAndItsPredicate()
     {
-        var statement = Parse(Owner.GetQueryPlanSummary(PlanWithOperator("Clustered Index Scan"), 40)).GetProperty("statements")[0];
+        var statement = Parse(Owner.GetQueryPlanSummary(PlanWithOperator("Clustered Index Scan"), null, 0, -1, 0, 40)).GetProperty("statements")[0];
         var scan = statement.GetProperty("operators").EnumerateArray()
             .Single(o => o.GetProperty("physical_op").GetString() == "Clustered Index Scan");
 
@@ -364,7 +364,7 @@ public class QueryStoreSchemaReaderTests
 
     [Test]
     public void PlanSummary_OfAnUnknownPlan_Fails() =>
-        Assert.Throws<ToolInputException>(() => Owner.GetQueryPlanSummary(999_999_999, 40));
+        Assert.Throws<ToolInputException>(() => Owner.GetQueryPlanSummary(999_999_999, null, 0, -1, 0, 40));
 
     #endregion
 
