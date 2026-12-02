@@ -50,8 +50,8 @@ Before connecting this server to any database, carefully consider:
   specific schemas where possible).
 - Use `max_query_rows` to limit how much data can be returned in a single call.
 - Prefer databases with anonymized or synthetic data for development and exploration.
-- AI agents can be **extremely creative** in finding ways to execute a task. Altouht this server 
-  is designed to be read-only and to validate all inputs, **there is always a risk of 
+- AI agents can be **extremely creative** in finding ways to execute a task. Although this server
+  is designed to be read-only and to validate all inputs, **there is always a risk of
   unintended consequences** when exposing database access to an AI agent.
 
 **Regardless of the precautions you take, the responsibility for any consequences arising
