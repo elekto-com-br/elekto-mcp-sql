@@ -100,3 +100,11 @@ package). Glama rebuilds on each GitHub Release.
 
 The README must keep `<!-- mcp-name: io.github.elekto-com-br/elekto-mcp-sql -->`: the MCP Registry
 reads it to accept the package, and CI fails without it.
+
+nuget.org shows the README packed in the package, which the `GeneratePackageReadme` target in the
+csproj writes from the repository's: it leaves out every line that carries `<!-- nuget:omit -->`
+and points each relative link to the file on GitHub at the release tag. nuget.org renders images
+only from the hosts it trusts, so a badge from any other host (Glama's, for one) ends its line with
+that marker; `verify-package.sh` fails on an image from an untrusted host, on a relative link and
+on a marker left in the packed copy. Never start a line with the marker: GitHub takes a line that
+begins with an HTML comment for raw HTML, and would not render the badge on it.

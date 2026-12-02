@@ -48,7 +48,6 @@
     <InternalsVisibleTo Include="Elekto.Mcp.Sql.Tests" />
   </ItemGroup>
   <ItemGroup>
-    <None Include="..\README.md" Pack="true" PackagePath="\" />
     <None Include="..\assets\elekto_logo_sq.300x300.png" Pack="true" PackagePath="\" />
   </ItemGroup>
 
@@ -59,7 +58,7 @@
     with the package it ships in.
   -->
   <PropertyGroup>
-    <BeforePack>$(BeforePack);GenerateMcpServerManifest</BeforePack>
+    <BeforePack>$(BeforePack);GenerateMcpServerManifest;GeneratePackageReadme</BeforePack>
   </PropertyGroup>
 
   <Target Name="GenerateMcpServerManifest">
@@ -73,6 +72,28 @@
 
     <ItemGroup>
       <None Include="$(McpServerManifestOutput)" Pack="true" PackagePath="/.mcp/" />
+    </ItemGroup>
+  </Target>
+
+  <!--
+    The README is written for GitHub, and nuget.org shows the packed copy differently: it renders
+    images only from the hosts it trusts, and empties the target of a relative link. This target
+    packs a copy without the lines that carry the HTML comment "nuget:omit", and with each relative
+    target pointing to the file on GitHub at the release tag, so the repository keeps a single
+    README. .github/scripts/verify-package.sh checks the result.
+  -->
+  <Target Name="GeneratePackageReadme">
+    <PropertyGroup>
+      <PackageReadmeOutput>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(IntermediateOutputPath)', 'README.md'))</PackageReadmeOutput>
+    </PropertyGroup>
+
+    <WritePackageReadme Source="$(MSBuildProjectDirectory)/../README.md"
+                        Destination="$(PackageReadmeOutput)"
+                        RepositoryUrl="$(RepositoryUrl)"
+                        GitRef="v$(Version)" />
+
+    <ItemGroup>
+      <None Include="$(PackageReadmeOutput)" Pack="true" PackagePath="/" />
     </ItemGroup>
   </Target>
 
@@ -93,6 +114,54 @@
         var text = File.ReadAllText(Source).Replace("$version$", PackageVersion);
         Directory.CreateDirectory(Path.GetDirectoryName(Destination));
         File.WriteAllText(Destination, text);
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <!--
+    Fenced code is copied as it is. Outside it, a line holding the omit marker is left out, and a
+    link or image target that is neither an anchor nor a URL is taken as a path in the repository:
+    an image goes to raw.githubusercontent.com, which nuget.org trusts, and any other file to its
+    page on GitHub.
+  -->
+  <UsingTask TaskName="WritePackageReadme"
+             TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Source ParameterType="System.String" Required="true" />
+      <Destination ParameterType="System.String" Required="true" />
+      <RepositoryUrl ParameterType="System.String" Required="true" />
+      <GitRef ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.Text.RegularExpressions" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        var repository = RepositoryUrl.TrimEnd('/');
+        if (repository.EndsWith(".git")) repository = repository.Substring(0, repository.Length - 4);
+        var files = repository + "/blob/" + GitRef + "/";
+        var images = repository.Replace("https://github.com/", "https://raw.githubusercontent.com/") + "/" + GitRef + "/";
+
+        var relative = new Regex(@"\]\((?!#|[A-Za-z][A-Za-z0-9+.-]*:|//)(?:\./|/)?([^)\s]+)");
+        var image = new Regex(@"\.(png|jpe?g|gif|svg|webp)$", RegexOptions.IgnoreCase);
+        var fence = new Regex(@"^ {0,3}(```|~~~)");
+
+        var lines = new List<string>();
+        var fenced = false;
+        foreach (var line in File.ReadAllText(Source).Split('\n'))
+        {
+            if (fence.IsMatch(line)) fenced = !fenced;
+            else if (!fenced && line.Contains("<!-- nuget:omit -->")) continue;
+            else if (!fenced)
+            {
+                lines.Add(relative.Replace(line, m =>
+                    "](" + (image.IsMatch(m.Groups[1].Value) ? images : files) + m.Groups[1].Value));
+                continue;
+            }
+            lines.Add(line);
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Destination));
+        File.WriteAllText(Destination, string.Join("\n", lines));
       ]]></Code>
     </Task>
   </UsingTask>
