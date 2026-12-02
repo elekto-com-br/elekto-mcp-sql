@@ -24,6 +24,9 @@ public class PlanCacheSchemaReaderTests
 
     private const string FromMasterMarker = "CacheFromMasterMarker";
 
+    /// <summary>A column alias of a query whose text has OPTION, then a parenthesis, then RECOMPILE, with no such hint.</summary>
+    private const string LookAlikeMarker = "CacheLookAlikeMarker";
+
     private static TestDatabase _db = null!;
 
     private static SchemaReader Owner => new(_db.ConnectionString);
@@ -66,6 +69,29 @@ public class PlanCacheSchemaReaderTests
         Execute(conn, "EXEC dbo.CacheProc @d = '2025-01-10';");
         Execute(conn, "EXEC dbo.CacheProc @d = '2025-01-10';");
         Execute(conn, "EXEC dbo.CacheRecompiled @d = '2025-01-10';");
+
+        // The hint in lower case, which a case-sensitive server collation would not match as written in upper case, and
+        // a query that names OPTION and RECOMPILE without the hint.
+        Execute(conn, """
+            CREATE PROCEDURE dbo.CacheLowerRecompile @d DATE AS
+            select count(*) as CacheLowerEveryRun from dbo.CacheProbe where D = @d option (recompile);
+            """);
+        Execute(conn, "EXEC dbo.CacheLowerRecompile @d = '2025-01-10';");
+        Run(conn, $"SELECT COUNT(*) AS {LookAlikeMarker}, MAX(V) AS OptionCount FROM dbo.CacheProbe "
+                  + "WHERE V IN (SELECT V AS RecompileValue FROM dbo.CacheProbe WHERE D = @d)");
+
+        // A scalar function SQL Server can inline (from SQL Server 2019), and a multi-statement table-valued function,
+        // neither of which sys.dm_exec_function_stats counts.
+        Execute(conn, "CREATE FUNCTION dbo.CacheInlineFn (@x INT) RETURNS INT AS BEGIN RETURN @x + 1; END;");
+        Execute(conn, """
+            CREATE FUNCTION dbo.CacheTvf (@d DATE) RETURNS @r TABLE (N INT) AS
+            BEGIN
+                INSERT @r (N) SELECT COUNT(*) AS CacheTvfCount FROM dbo.CacheProbe WHERE D = @d;
+                RETURN;
+            END;
+            """);
+        Run(conn, "SELECT MAX(dbo.CacheInlineFn(V)) AS CacheInlineCaller FROM dbo.CacheProbe WHERE D = @d");
+        Run(conn, "SELECT N AS CacheTvfCaller FROM dbo.CacheTvf(@d)");
 
         using var master = new SqlConnection(_db.ConnectionStringFor("master"));
         master.Open();
@@ -310,12 +336,114 @@ public class PlanCacheSchemaReaderTests
         var newest = Find(null, orderBy: "newest", top: 100).GetProperty("queries").EnumerateArray()
             .Select(q => q.GetProperty("statement_text").GetString() ?? "").ToList();
 
+        // The permission check is told by a fragment of its own: check_permissions, which the Reader_ tests call, sends
+        // other checks that this tool lists, as it lists any other tool's queries.
         Assert.Multiple(() =>
         {
             Assert.That(newest, Has.Some.Contains(Marker), "the database's own statements are still there");
             Assert.That(newest, Has.None.Contains("sys.dm_exec_query_stats"));
             Assert.That(newest, Has.None.Contains("sys.dm_exec_requests"));
-            Assert.That(newest, Has.None.Contains("HAS_PERMS_BY_NAME"));
+            Assert.That(newest, Has.None.Contains("'DATABASE', 'SELECT'"));
+        });
+    }
+
+    /// <remarks>
+    /// Under PARAMETERIZATION FORCED, SQL Server caches each statement of a plain batch as a parameterized statement of
+    /// its own, whose text drops the marker comment; it leaves alone a batch the client parameterized, as the tools send
+    /// theirs.
+    /// </remarks>
+    [Test]
+    public void Find_InADatabaseWithForcedParameterization_StillLeavesOutTheQueriesThisServerSends()
+    {
+        const string database = TestDatabase.DatabaseName + "_Forced";
+        using var master = new SqlConnection(_db.ConnectionStringFor("master"));
+        master.Open();
+        DropDatabaseIfExists(master, database);
+        Execute(master, $"CREATE DATABASE [{database}];");
+        try
+        {
+            Execute(master, $"ALTER DATABASE [{database}] SET PARAMETERIZATION FORCED;");
+            var reader = new SchemaReader(_db.ConnectionStringFor(database));
+            reader.FindCachedQueries(null, null, null, "newest", 20);
+            reader.GetActiveRequests(50);
+
+            var newest = Parse(reader.FindCachedQueries(null, null, null, "newest", 100)).GetProperty("queries").EnumerateArray()
+                .Select(q => q.GetProperty("statement_text").GetString() ?? "").ToList();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(newest, Has.None.Contains("all_columns"), "find_cached_queries' check of the spill columns");
+                Assert.That(newest, Has.None.Contains("server_permissions"), "the check of the server permission");
+                Assert.That(newest, Has.None.Contains("dm_exec_requests"), "get_active_requests' own queries");
+            });
+        }
+        finally
+        {
+            DropDatabaseIfExists(master, database);
+        }
+    }
+
+    [Test]
+    public void Find_ByProcedureAndATextNoneOfItsStatementsHas_SaysNothingOfStatementsWithoutFigures()
+    {
+        var result = Find("NoSuchFragmentAnywhere", "CacheProc", "dbo");
+        var notes = result.GetProperty("notes").EnumerateArray().Select(n => n.GetString()).ToList();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.GetProperty("query_count").GetInt32(), Is.EqualTo(0));
+            Assert.That(result.GetProperty("module_stats").GetArrayLength(), Is.EqualTo(1));
+            Assert.That(notes, Has.None.Contains("no statement with figures"));
+            Assert.That(notes, Has.None.Contains("Nothing of"));
+        });
+    }
+
+    [Test]
+    public void Find_AStatementWithTheHintInLowerCase_IsMarked() =>
+        Assert.That(Find(null, "CacheLowerRecompile", "dbo").GetProperty("queries").EnumerateArray().Single()
+            .GetProperty("option_recompile").GetBoolean(), Is.True);
+
+    [Test]
+    public void Find_AStatementThatOnlyNamesOptionAndRecompile_IsNotMarked() =>
+        Assert.That(Find(LookAlikeMarker).GetProperty("queries")[0].TryGetProperty("option_recompile", out _), Is.False,
+            "OptionCount ... IN (SELECT V AS RecompileValue ...) is no OPTION (RECOMPILE)");
+
+    [Test]
+    public void Find_AScalarFunctionSqlServerInlines_IsNotSaidNotToHaveRun()
+    {
+        using (var conn = new SqlConnection(_db.ConnectionString))
+        using (var level = conn.CreateCommand())
+        {
+            conn.Open();
+            level.CommandText =
+                "SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS int), compatibility_level FROM sys.databases WHERE name = DB_NAME();";
+            using var read = level.ExecuteReader();
+            read.Read();
+            if (read.GetInt32(0) < 15 || Convert.ToInt32(read.GetValue(1)) < 150)
+                Assert.Ignore("Scalar UDF inlining came with SQL Server 2019, at compatibility level 150.");
+        }
+
+        var notes = Find(null, "CacheInlineFn", "dbo").GetProperty("notes").EnumerateArray().Select(n => n.GetString()).ToList();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(notes, Has.Some.Contains("dbo.CacheInlineFn is a scalar function SQL Server can inline"));
+            Assert.That(notes, Has.None.Contains("Nothing of"));
+        });
+    }
+
+    [Test]
+    public void Find_AMultiStatementTableValuedFunction_ListsItsStatements_AndSaysItKeepsNoTotals()
+    {
+        var result = Find(null, "CacheTvf", "dbo");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.GetProperty("queries").EnumerateArray().Select(q => q.GetProperty("statement_text").GetString()),
+                Has.Some.Contains("CacheTvfCount"));
+            Assert.That(result.GetProperty("module_stats").GetArrayLength(), Is.EqualTo(0));
+            Assert.That(result.GetProperty("notes").EnumerateArray().Select(n => n.GetString()),
+                Has.Some.Contains("dbo.CacheTvf is a multi-statement table-valued function"));
         });
     }
 
@@ -377,10 +505,28 @@ public class PlanCacheSchemaReaderTests
         var statement = ProcedureStatement("CacheProcSecond");
         var handle = statement.GetProperty("plan_handle").GetString();
         var start = statement.GetProperty("statement_start_offset").GetInt32();
+        var end = statement.GetProperty("statement_end_offset").GetInt32();
 
-        var ex = Assert.Throws<ToolInputException>(() => Owner.GetQueryPlanSummary(0, handle, start + 2, -1, 0, 40));
+        var ex = Assert.Throws<ToolInputException>(() => Owner.GetQueryPlanSummary(0, handle, start + 2, end, 0, 40));
 
         Assert.That(ex!.Message, Does.Contain("no statement of it"));
+    }
+
+    /// <remarks>
+    /// The plan cache gives every statement, the last one too, the offset where it ends, and sys.dm_exec_text_query_plan
+    /// picks one by both offsets: with -1 as its end, even the last statement comes back with no plan.
+    /// </remarks>
+    [Test]
+    public void PlanSummary_OfTheLastStatement_HasItsOwnEndOffset_NotMinusOne()
+    {
+        var statement = ProcedureStatement("CacheProcSecond");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(statement.GetProperty("statement_end_offset").GetInt32(), Is.Not.EqualTo(-1));
+            Assert.Throws<ToolInputException>(() => Owner.GetQueryPlanSummary(0, statement.GetProperty("plan_handle").GetString(),
+                statement.GetProperty("statement_start_offset").GetInt32(), -1, 0, 40));
+        });
     }
 
     [Test]
@@ -450,6 +596,7 @@ public class PlanCacheSchemaReaderTests
             var report = Parse(reader.CheckPermissions());
             var area = PlanCacheArea(report);
             var indexUsage = report.GetProperty("tools").EnumerateArray().Single(t => t.GetProperty("area").GetString() == "index_usage");
+            var queryStore = report.GetProperty("tools").EnumerateArray().Single(t => t.GetProperty("area").GetString() == "query_store");
 
             Assert.Multiple(() =>
             {
@@ -460,12 +607,44 @@ public class PlanCacheSchemaReaderTests
                 Assert.That(area.GetProperty("grant").ValueKind, Is.EqualTo(JsonValueKind.Null));
                 Assert.That(indexUsage.GetProperty("missing").GetString(), Does.EndWith("(denied)"));
                 Assert.That(indexUsage.GetProperty("grant").ValueKind, Is.EqualTo(JsonValueKind.Null));
-                Assert.That(report.GetProperty("grant_script").GetString() ?? "", Does.Not.Contain("VIEW SERVER"));
+                // The server DENY refuses the database permission too, whatever is granted in the database.
+                Assert.That(queryStore.GetProperty("missing").GetString(), Does.EndWith("(denied on the server)"));
+                Assert.That(queryStore.GetProperty("grant").ValueKind, Is.EqualTo(JsonValueKind.Null));
+                Assert.That(report.GetProperty("grant_script").GetString() ?? "",
+                    Does.Not.Contain("VIEW SERVER").And.Not.Contain("VIEW DATABASE"));
             });
         }
         finally
         {
             // REVOKE takes away the GRANT and the DENY alike.
+            Execute(master, $"REVOKE VIEW SERVER STATE FROM [{TestDatabase.ReaderLogin}];");
+        }
+    }
+
+    /// <remarks>ALTER SERVER STATE covers VIEW SERVER STATE, so a DENY of it refuses the DMVs to a login granted that.</remarks>
+    [Test]
+    public void Reader_WithAlterServerStateDenied_IsToldOfTheDeny_NotOfAGrant()
+    {
+        if (_db.RestrictedLoginsUnavailable is not null) Assert.Ignore(_db.RestrictedLoginsUnavailable);
+
+        var reader = _db.ReaderAs(TestDatabase.ReaderLogin);
+        using var master = new SqlConnection(_db.ConnectionStringFor("master"));
+        master.Open();
+        Execute(master, $"GRANT VIEW SERVER STATE TO [{TestDatabase.ReaderLogin}];");
+        try
+        {
+            Execute(master, $"DENY ALTER SERVER STATE TO [{TestDatabase.ReaderLogin}];");
+            var ex = Assert.Throws<ToolInputException>(() => reader.FindCachedQueries(Marker, null, null, "duration", 20));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(ex!.Message, Does.Contain("denied to [" + TestDatabase.ReaderLogin + "]"));
+                Assert.That(ex.Hint, Does.Contain("No GRANT lifts a DENY").And.Not.Contain("GRANT VIEW"));
+            });
+        }
+        finally
+        {
+            Execute(master, $"REVOKE ALTER SERVER STATE FROM [{TestDatabase.ReaderLogin}];");
             Execute(master, $"REVOKE VIEW SERVER STATE FROM [{TestDatabase.ReaderLogin}];");
         }
     }
@@ -484,12 +663,16 @@ public class PlanCacheSchemaReaderTests
             var query = Parse(reader.FindCachedQueries(Marker, null, null, "duration", 20)).GetProperty("queries")[0];
             var summary = Parse(reader.GetQueryPlanSummary(0, query.GetProperty("plan_handle").GetString(),
                 query.GetProperty("statement_start_offset").GetInt32(), query.GetProperty("statement_end_offset").GetInt32(), 0, 40));
+            var area = PlanCacheArea(Parse(reader.CheckPermissions()));
 
+            // The reader lacks VIEW DEFINITION, so the tools work but cannot name the modules it holds no permission on.
             Assert.Multiple(() =>
             {
                 Assert.That(query.GetProperty("executions").GetInt64(), Is.EqualTo(3));
                 Assert.That(summary.GetProperty("statement_count").GetInt32(), Is.EqualTo(1));
-                Assert.That(PlanCacheArea(Parse(reader.CheckPermissions())).GetProperty("status").GetString(), Is.EqualTo("complete"));
+                Assert.That(area.GetProperty("status").GetString(), Is.EqualTo("partial"));
+                Assert.That(area.GetProperty("missing").GetString(), Is.EqualTo("VIEW DEFINITION on the database"));
+                Assert.That(area.GetProperty("grant").GetString(), Does.StartWith("GRANT VIEW DEFINITION"));
             });
         }
         finally
@@ -509,4 +692,13 @@ public class PlanCacheSchemaReaderTests
         cmd.CommandText = sql;
         cmd.ExecuteNonQuery();
     }
+
+    private static void DropDatabaseIfExists(SqlConnection master, string database) =>
+        Execute(master, $"""
+            IF DB_ID('{database}') IS NOT NULL
+            BEGIN
+                ALTER DATABASE [{database}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+                DROP DATABASE [{database}];
+            END
+            """);
 }

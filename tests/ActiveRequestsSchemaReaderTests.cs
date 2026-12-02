@@ -133,7 +133,121 @@ public class ActiveRequestsSchemaReaderTests
             Assert.That(waiting.GetProperty("wait_resource_description").GetString(), Does.StartWith("pagelock"));
             Assert.That(waiting.GetProperty("wait_object").GetString(), Is.EqualTo("dbo.LockProbe"));
             Assert.That(waiting.GetProperty("wait_index").GetString(), Is.EqualTo("PK_LockProbe"));
+            // The page lookup, from SQL Server 2019, would name the same table and index, and add the page's type.
+            Assert.That(waiting.TryGetProperty("wait_page_type", out _), Is.False, "named by its partition, not by its page");
         });
+    }
+
+    /// <remarks>
+    /// The waiter queues on the schema lock of an ALTER left open in a transaction, which the catalog views and
+    /// OBJECT_NAME wait on too: the lookup of the table's name gives up after two seconds instead of holding the whole
+    /// answer for the command timeout, 30 seconds here.
+    /// </remarks>
+    [Test]
+    public void RequestQueuedBehindDdl_IsListed_WithoutWaitingOnTheCatalog()
+    {
+        using var scene = BlockingScene.Start(_db,
+            holder: "BEGIN TRANSACTION; ALTER TABLE dbo.LockProbe ADD DdlProbe INT NULL;",
+            holderDatabase: TestDatabase.DatabaseName,
+            waiter: "SELECT COUNT(*) FROM dbo.LockProbe;");
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var result = Parse(Owner.GetActiveRequests(50));
+        watch.Stop();
+        var waiting = Request(result, scene.Waiting);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(watch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(15)));
+            Assert.That(waiting.GetProperty("wait_type").GetString(), Does.StartWith("LCK_M_"));
+            Assert.That(waiting.GetProperty("blocking_session_id").GetInt32(), Is.EqualTo(scene.Head));
+            Assert.That(result.GetProperty("visibility").GetProperty("unavailable").EnumerateArray()
+                    .Select(u => (u.GetProperty("section").GetString(), u.GetProperty("error_number").GetInt32())),
+                Has.Member(("wait_objects", 1222)));
+        });
+    }
+
+    /// <remarks>
+    /// One MARS session runs two requests at once: one streams rows its client has not read, the other waits on a row the
+    /// head holds. Each keeps its own wait and blocker, though both are of the same session.
+    /// </remarks>
+    [Test]
+    public void MarsSession_TwoRequests_EachKeepsItsOwnBlocker()
+    {
+        var unpooled = new SqlConnectionStringBuilder(_db.ConnectionString) { Pooling = false };
+        using var head = new SqlConnection(unpooled.ConnectionString);
+        head.Open();
+        Execute(head, "BEGIN TRANSACTION; UPDATE dbo.LockProbe SET V = V + 1 WHERE Id = 1500;");
+        unpooled.MultipleActiveResultSets = true;
+        using var session = new SqlConnection(unpooled.ConnectionString);
+        session.Open();
+        // SqlClient gives a MARS connection's ServerProcessId as 0.
+        int sessionId;
+        using (var spid = session.CreateCommand())
+        {
+            spid.CommandText = "SELECT @@SPID;";
+            sessionId = Convert.ToInt32(spid.ExecuteScalar());
+        }
+        // More rows than the network buffers hold, so that the request waits on its client; few enough to drain at once.
+        using var streaming = session.CreateCommand();
+        streaming.CommandText = "SELECT TOP (200000) a.object_id AS MarsStreaming FROM sys.all_objects a CROSS JOIN sys.all_objects b;";
+        var rows = streaming.ExecuteReader();
+        Task? blockedTask = null;
+        try
+        {
+            rows.Read();
+            using var blocked = session.CreateCommand();
+            blocked.CommandText = "SELECT V AS MarsBlocked FROM dbo.LockProbe WHERE Id = 1500;";
+            blocked.CommandTimeout = 120;
+            blockedTask = blocked.ExecuteScalarAsync();
+            WaitUntilBlockedBy(head.ServerProcessId);
+
+            var result = Parse(Owner.GetActiveRequests(50));
+            var mine = result.GetProperty("requests").EnumerateArray()
+                .Where(r => r.GetProperty("session_id").GetInt32() == sessionId).ToList();
+            var waiting = mine.Single(r => r.GetProperty("statement_text").GetString()!.Contains("MarsBlocked"));
+            var reading = mine.Single(r => r.GetProperty("statement_text").GetString()!.Contains("MarsStreaming"));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(waiting.GetProperty("blocking_session_id").GetInt32(), Is.EqualTo(head.ServerProcessId));
+                Assert.That(waiting.GetProperty("head_blocker_session_id").GetInt32(), Is.EqualTo(head.ServerProcessId));
+                Assert.That(reading.TryGetProperty("blocking_session_id", out _), Is.False, "the streaming request is not blocked");
+                Assert.That(reading.TryGetProperty("head_blocker_session_id", out _), Is.False);
+                Assert.That(reading.TryGetProperty("wait_resource_description", out var description)
+                            && description.GetString()!.Contains("keylock"), Is.False, "the lock wait is the other request's");
+                Assert.That(result.GetProperty("blocked_count").GetInt32(), Is.EqualTo(1));
+            });
+        }
+        finally
+        {
+            // The head goes first: the session's streaming request cannot send the rest of its rows while its other
+            // request waits on the lock, so the reader would close only after the lock wait ends.
+            Execute(head, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;");
+            try
+            {
+                blockedTask?.Wait(TimeSpan.FromSeconds(30));
+            }
+            catch (AggregateException)
+            {
+            }
+            rows.Dispose();
+        }
+
+        void WaitUntilBlockedBy(int blocker)
+        {
+            using var observer = new SqlConnection(_db.ConnectionStringFor("master"));
+            observer.Open();
+            var deadline = DateTime.UtcNow.AddSeconds(15);
+            while (DateTime.UtcNow < deadline)
+            {
+                using var cmd = observer.CreateCommand();
+                cmd.CommandText = $"SELECT COUNT(*) FROM sys.dm_exec_requests WHERE session_id = {sessionId} AND blocking_session_id = {blocker};";
+                if ((int)cmd.ExecuteScalar()! > 0) return;
+                Thread.Sleep(100);
+            }
+            Assert.Fail($"The MARS session's second request never showed as blocked by {blocker}.");
+        }
     }
 
     /// <remarks>
@@ -260,6 +374,68 @@ public class ActiveRequestsSchemaReaderTests
         Assert.That(pages[42], Is.EqualTo(("dbo.LockProbe", "PK_LockProbe", "DATA_PAGE")));
     }
 
+    /// <remarks>
+    /// sys.dm_db_page_info fails with error 916 for a page of a database the login cannot open, and one such page fails
+    /// the whole lookup: such a page is left out, and the others are still named.
+    /// </remarks>
+    [Test]
+    public void PageLookup_LeavesOutAPageOfADatabaseTheLoginCannotOpen()
+    {
+        if (_db.RestrictedLoginsUnavailable is not null) Assert.Ignore(_db.RestrictedLoginsUnavailable);
+
+        const string closed = TestDatabase.DatabaseName + "_Closed";
+        using var master = new SqlConnection(_db.ConnectionStringFor("master"));
+        master.Open();
+        DropDatabaseIfExists(master, closed);
+        Execute(master, $"CREATE DATABASE [{closed}];");
+        Execute(master, $"GRANT VIEW SERVER STATE TO [{TestDatabase.ReaderLogin}];");
+        try
+        {
+            var (major, here) = LocatePage(_db.ConnectionString, "dbo.LockProbe", 1500);
+            if (major < 15) Assert.Ignore("sys.dm_db_page_info came with SQL Server 2019.");
+            using (var conn = new SqlConnection(_db.ConnectionStringFor(closed)))
+            {
+                conn.Open();
+                Execute(conn, "CREATE TABLE dbo.ClosedProbe (Id INT NOT NULL, V INT NOT NULL); INSERT dbo.ClosedProbe (Id, V) VALUES (1, 0);");
+            }
+            var (_, there) = LocatePage(_db.ConnectionStringFor(closed), "dbo.ClosedProbe", 1);
+
+            // The reader has a user in the test database alone.
+            using var asReader = new SqlConnection(new SqlConnectionStringBuilder(_db.ConnectionString) { Pooling = false }.ConnectionString);
+            asReader.Open();
+            Execute(asReader, $"EXECUTE AS LOGIN = '{TestDatabase.ReaderLogin}';");
+            var pages = Owner.ReadPageObjects(asReader, [(1, here), (2, there)]);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(pages[1].Object, Is.EqualTo("dbo.LockProbe"));
+                Assert.That(pages.ContainsKey(2), Is.False);
+            });
+        }
+        finally
+        {
+            Execute(master, $"REVOKE VIEW SERVER STATE FROM [{TestDatabase.ReaderLogin}];");
+            DropDatabaseIfExists(master, closed);
+        }
+    }
+
+    /// <summary>The server's major version, and the page that holds the row of <paramref name="table"/> with that Id.</summary>
+    private static (int Major, SchemaReader.WaitResource Page) LocatePage(string connectionString, string table, int id)
+    {
+        using var conn = new SqlConnection(connectionString);
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"""
+            SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS int), DB_ID(), pl.file_id, pl.page_id
+            FROM {table} CROSS APPLY sys.fn_PhysLocCracker(%%physloc%%) pl
+            WHERE Id = {id};
+            """;
+        using var located = cmd.ExecuteReader();
+        located.Read();
+        return (located.GetInt32(0), new SchemaReader.WaitResource("PAGE", Convert.ToInt32(located.GetValue(1)), null, null,
+            Convert.ToInt32(located.GetValue(2)), Convert.ToInt64(located.GetValue(3))));
+    }
+
     #region Permissions
 
     [Test]
@@ -382,22 +558,35 @@ public class ActiveRequestsSchemaReaderTests
             var unpooled = (string database) => new SqlConnectionStringBuilder(db.ConnectionStringFor(database)) { Pooling = false }.ConnectionString;
             var withThird = holder is null;
 
+            // A scene that fails half-built closes what it opened: an unpooled session left open would keep its locks,
+            // and every later scene would queue behind them.
             var head = Open(unpooled(holderDatabase));
-            Execute(head, holder ?? $"BEGIN TRANSACTION; UPDATE [{TestDatabase.DatabaseName}].dbo.LockProbe SET V = V + 1 WHERE Id = 1;");
+            SqlConnection? waiting = null, last = null;
+            try
+            {
+                Execute(head, holder ?? $"BEGIN TRANSACTION; UPDATE [{TestDatabase.DatabaseName}].dbo.LockProbe SET V = V + 1 WHERE Id = 1;");
 
-            var waiting = Open(unpooled(waiterDatabase));
-            if (withThird) Execute(waiting, "BEGIN TRANSACTION; UPDATE dbo.LockProbe SET V = V + 1 WHERE Id = 2;");
-            var waitingTask = Background(waiting, waiter ?? "SELECT V FROM dbo.LockProbe WHERE Id = 1;");
-            var scene = new BlockingScene(head, waiting, null, waitingTask, null, SessionId(head), SessionId(waiting), 0);
-            scene.WaitUntilBlocked(db, scene.Waiting);
-            if (!withThird) return scene;
+                waiting = Open(unpooled(waiterDatabase));
+                if (withThird) Execute(waiting, "BEGIN TRANSACTION; UPDATE dbo.LockProbe SET V = V + 1 WHERE Id = 2;");
+                var waitingTask = Background(waiting, waiter ?? "SELECT V FROM dbo.LockProbe WHERE Id = 1;");
+                var scene = new BlockingScene(head, waiting, null, waitingTask, null, SessionId(head), SessionId(waiting), 0);
+                scene.WaitUntilBlocked(db, scene.Waiting);
+                if (!withThird) return scene;
 
-            // Started once the second is blocked, so that the second has run longer.
-            var last = Open(unpooled(TestDatabase.DatabaseName));
-            var lastTask = Background(last, "SELECT V FROM dbo.LockProbe WHERE Id = 2;");
-            scene = new BlockingScene(head, waiting, last, waitingTask, lastTask, scene.Head, scene.Waiting, SessionId(last));
-            scene.WaitUntilBlocked(db, scene.Last);
-            return scene;
+                // Started once the second is blocked, so that the second has run longer.
+                last = Open(unpooled(TestDatabase.DatabaseName));
+                var lastTask = Background(last, "SELECT V FROM dbo.LockProbe WHERE Id = 2;");
+                scene = new BlockingScene(head, waiting, last, waitingTask, lastTask, scene.Head, scene.Waiting, SessionId(last));
+                scene.WaitUntilBlocked(db, scene.Last);
+                return scene;
+            }
+            catch
+            {
+                last?.Dispose();
+                waiting?.Dispose();
+                head.Dispose();
+                throw;
+            }
         }
 
         private static SqlConnection Open(string connectionString)

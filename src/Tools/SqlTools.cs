@@ -544,13 +544,15 @@ public sealed class SqlTools
 
     [McpServerTool(Title = "Find statements in the plan cache", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
-        "Lists this database's statements in SQL Server's plan cache, leaving out this server's own diagnostic queries, " +
+        "Lists this database's statements in SQL Server's plan cache, leaving out the queries this server sends to read " +
+        "the cache and the sessions, " +
         "with what their runs cost since each plan was cached: per statement, when its plan was compiled and how many " +
         "times (plan_generation_num), its last run, executions, total, average, maximum and last duration, CPU and " +
         "logical reads, physical reads, rows, degree of parallelism, memory grant and spills, the query and plan hashes, " +
         "the first 300 characters of the statement, and the plan_handle with the statement's offsets, which " +
         "get_query_plan_summary takes. With object_name, the statements of that procedure, function or trigger, the " +
-        "variants SQL Server 2022+ keeps of a parameter-sensitive one included, and its own totals. Use it when a query " +
+        "variants SQL Server 2022+ keeps of a parameter-sensitive one included, and the totals SQL Server keeps for a " +
+        "procedure, scalar function or trigger. Use it when a query " +
         "is slow and the Query Store is off, as it is by default before SQL Server 2022, or to see the plan in use now. " +
         "The cache keeps no history: a plan evicted, recompiled or lost to a restart takes its figures with it, so where " +
         "the Query Store is on use find_query_store_queries and get_query_store_history for what changed over days. " +
@@ -563,7 +565,8 @@ public sealed class SqlTools
                      "Empty means any text. Example: '[dbo].[GenericSecurity]'")]
         string text_pattern = "",
         [Description("Procedure, function or trigger whose statements to list, bare, with no schema prefix; the answer " +
-                     "then adds its own totals in module_stats. Empty means any statement, inside a module or not. " +
+                     "then adds, for a procedure, scalar function or trigger, its own totals in module_stats. Empty means " +
+                     "any statement, inside a module or not. " +
                      "Example: 'AutoRegisterEquity'")]
         string object_name = "",
         [Description("Schema of object_name, which it needs. Empty searches every schema. Example: 'AutoRegister'")]
@@ -590,8 +593,8 @@ public sealed class SqlTools
         "Use it when something is slow or stuck right now; for what ran before use find_cached_queries or the Query " +
         "Store tools, such as find_query_store_queries. It shows other sessions' login, host name, program and SQL text, " +
         "which can carry literal values. Needs VIEW SERVER STATE (2022+: VIEW SERVER PERFORMANCE STATE): without it SQL " +
-        "Server shows a login its own session alone, so the call fails, naming the GRANT, rather than report nothing " +
-        "running.")]
+        "Server shows a login its own session alone, so the call fails, naming the GRANT that adds it or the DENY that " +
+        "refuses it, rather than report nothing running.")]
     public string get_active_requests(
         [Description("Name of the database as registered in the configuration.")]
         string database,
@@ -626,11 +629,11 @@ public sealed class SqlTools
                      "reported as gone; those tools give the handle of the plan in use now.")]
         string plan_handle = "",
         [Description("With plan_handle, where the statement starts in its batch, as find_cached_queries or " +
-                     "get_active_requests return it, to summarize that statement alone. Leave it at 0, and " +
-                     "statement_end_offset at -1, for every statement of the plan.")]
+                     "get_active_requests return it, to summarize that statement alone, with its statement_end_offset. " +
+                     "Leave it at 0, and statement_end_offset at -1, for every statement of the plan.")]
         int statement_start_offset = 0,
-        [Description("With plan_handle, where the statement ends, as those tools return it; -1 (the default) is the " +
-                     "end of the batch.")]
+        [Description("With plan_handle, where the statement ends, as those tools return it with statement_start_offset. " +
+                     "-1 (the default) goes only with statement_start_offset 0: both mean every statement of the plan.")]
         int statement_end_offset = -1,
         [Description("Number of one statement to return alone, its statement_number. 0 (default) returns every " +
                      "statement, or the 20 costliest, with statement_index listing them all, when there are more.")]

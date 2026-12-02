@@ -52,7 +52,7 @@ public class PlanCacheInputTests
 
     [TestCase(0, -1, TestName = "Offsets_WholeBatch_AreAccepted")]
     [TestCase(100, 198, TestName = "Offsets_OfOneStatement_AreAccepted")]
-    [TestCase(204, -1, TestName = "Offsets_OfTheLastStatement_AreAccepted")]
+    [TestCase(204, 442, TestName = "Offsets_OfTheLastStatement_AreAccepted")]
     public void Offsets_AreAccepted(int start, int end) =>
         Assert.DoesNotThrow(() => SchemaReader.CheckStatementOffsets(start, end));
 
@@ -62,6 +62,8 @@ public class PlanCacheInputTests
     [TestCase(10, 8, TestName = "Offsets_EndBeforeTheStart_IsRefused")]
     [TestCase(10, 13, TestName = "Offsets_OddEnd_IsRefused")]
     [TestCase(0, -2, TestName = "Offsets_EndBelowMinusOne_IsRefused")]
+    // The plan cache gives the last statement its own end offset too; -1 with a start picks no statement.
+    [TestCase(204, -1, TestName = "Offsets_AStartWithMinusOne_IsRefused")]
     public void Offsets_AreRefused(int start, int end) =>
         Assert.Throws<ToolInputException>(() => SchemaReader.CheckStatementOffsets(start, end));
 
@@ -275,6 +277,43 @@ public class PlanCacheInputTests
             Assert.That(SchemaReader.UnnamedBlocker(-2), Does.Contain("orphaned distributed transaction"));
         });
     }
+
+    [Test]
+    public void Chain_ThroughALatchWaitWhoseOwnerIsUnknown_EndsAtTheLockHolder()
+    {
+        // 60 waits on 55's lock; 55 waits on a page read, whose latch owner SQL Server does not track (-5).
+        var (chains, headOf, members) = SchemaReader.BuildBlockingChains(
+            new Dictionary<int, int> { [60] = 55, [55] = -5 }, [55, 60]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(chains.Single().Head, Is.EqualTo(55));
+            Assert.That(chains.Single().Blocked, Is.EqualTo(new[] { 60 }));
+            Assert.That(headOf.ContainsKey(55), Is.False, "a latch wait whose owner is unknown blocks no one");
+            Assert.That(members, Is.EquivalentTo(new[] { 55 }));
+        });
+    }
+
+    [TestCase(-4)]
+    [TestCase(-5)]
+    public void LatchWait_WhoseOwnerSqlServerCannotName_IsNoBlocking(int blocker)
+    {
+        var (chains, headOf, _) = SchemaReader.BuildBlockingChains(new Dictionary<int, int> { [70] = blocker }, [70]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(chains, Is.Empty);
+            Assert.That(headOf, Is.Empty);
+            Assert.That(SchemaReader.IsBlocker(blocker), Is.False);
+        });
+    }
+
+    [TestCase(51, true)]
+    [TestCase(-2, true)]
+    [TestCase(-3, true)]
+    [TestCase(0, false)]
+    public void Blocker_IsASessionOrATransactionSqlServerCannotTieToOne(int blocker, bool blocks) =>
+        Assert.That(SchemaReader.IsBlocker(blocker), Is.EqualTo(blocks));
 
     [Test]
     public void Chain_ThatLoops_IsADeadlock()

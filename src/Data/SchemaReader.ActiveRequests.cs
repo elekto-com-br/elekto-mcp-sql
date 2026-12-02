@@ -27,8 +27,16 @@ namespace Elekto.Mcp.Sql.Data;
 /// </para>
 /// <para>
 /// A request's own blocking_session_id names one session; a parallel request can have tasks blocked by others, which
-/// sys.dm_os_waiting_tasks shows with the resource each waits on. Both are read. The blocking_session_id values below
-/// zero are SQL Server's for blockers it cannot name.
+/// sys.dm_os_waiting_tasks shows with the resource each waits on. Both are read, and each task is tied to its request
+/// (sys.dm_os_tasks), since the requests of one MARS session wait apart. Of the blocking_session_id values below zero,
+/// -2 and -3 are transactions SQL Server cannot tie to a session, which head their chains; -4 and -5 are latch waits
+/// whose owner it could not tell or does not track, as for a read from disk, which by themselves block no one: the
+/// request keeps them in its blocking_session_id, and no chain counts them.
+/// </para>
+/// <para>
+/// OBJECT_NAME, OBJECT_SCHEMA_NAME and the catalog views wait on the schema lock that DDL holds or waits for, so the
+/// list reads no name: the modules, tables and indexes are named in steps of their own, which give up on a lock after
+/// <see cref="MetadataLockTimeoutMs"/> and leave the ids as they are.
 /// </para>
 /// <para>
 /// A lock wait is named by what the waiting task's resource_description (sys.dm_os_waiting_tasks) says it is on: a
@@ -174,7 +182,10 @@ public sealed partial class SchemaReader
     /// Follows each of <paramref name="sessions"/> up through <paramref name="blockerOf"/> to the session that blocks
     /// without being blocked, and returns the chains, the head of each session, and every session met on the way.
     /// </summary>
-    /// <param name="blockerOf">Each blocked session and the one blocking it, as SQL Server names it.</param>
+    /// <param name="blockerOf">
+    /// Each blocked session and the one blocking it, as SQL Server names it; a latch wait whose owner SQL Server cannot
+    /// name (-4, -5) is no blocker, so a session in one is not blocked, or heads its chain (see <see cref="IsBlocker"/>).
+    /// </param>
     internal static (List<BlockingChain> Chains, Dictionary<int, int> HeadOf, HashSet<int> Members) BuildBlockingChains(
         IReadOnlyDictionary<int, int> blockerOf, IEnumerable<int> sessions)
     {
@@ -184,10 +195,10 @@ public sealed partial class SchemaReader
 
         foreach (var session in sessions)
         {
-            if (!blockerOf.TryGetValue(session, out var current)) continue;
+            if (!blockerOf.TryGetValue(session, out var current) || !IsBlocker(current)) continue;
 
             var path = new List<int> { session };
-            while (current > 0 && !path.Contains(current) && blockerOf.TryGetValue(current, out var next))
+            while (current > 0 && !path.Contains(current) && blockerOf.TryGetValue(current, out var next) && IsBlocker(next))
             {
                 path.Add(current);
                 current = next;
@@ -220,6 +231,14 @@ public sealed partial class SchemaReader
         return (chains, headOf, members);
     }
 
+    /// <summary>
+    /// Whether a blocking_session_id names something that holds what the session waits for: a session, an orphaned
+    /// distributed transaction (-2) or a deferred recovery transaction (-3). -4 and -5 are latch waits whose owner SQL
+    /// Server could not tell or does not track, as for a read from disk, which Microsoft's documentation says are no
+    /// problem by themselves; 0 is no blocker at all.
+    /// </summary>
+    internal static bool IsBlocker(int blockingSessionId) => blockingSessionId > 0 || blockingSessionId is -2 or -3;
+
     /// <summary>What SQL Server means by a blocking_session_id below zero.</summary>
     internal static string? UnnamedBlocker(int sessionId) => sessionId switch
     {
@@ -244,7 +263,14 @@ public sealed partial class SchemaReader
         };
 
     /// <summary>A request as read from sys.dm_exec_requests, with what the answer shows of it.</summary>
-    private sealed record ActiveRequest(int SessionId, int BlockingSessionId, long ElapsedMs, Dictionary<string, object?> Fields);
+    /// <param name="ModuleId">The procedure, function or trigger it runs, which a step of its own names.</param>
+    /// <param name="ModuleDatabaseId">The database that holds <paramref name="ModuleId"/>.</param>
+    private sealed record ActiveRequest(
+        int SessionId, int RequestId, int BlockingSessionId, long ElapsedMs, int? ModuleId, int? ModuleDatabaseId,
+        Dictionary<string, object?> Fields);
+
+    /// <summary>A session on a chain that the list does not show, with the module it runs, which a step of its own names.</summary>
+    private sealed record Blocker(int SessionId, int? ModuleId, int? ModuleDatabaseId, Dictionary<string, object?> Fields);
 
     public string GetActiveRequests(int top)
     {
@@ -257,8 +283,7 @@ public sealed partial class SchemaReader
                 "without it SQL Server shows a login its own session alone, without an error, which would read as nothing running");
 
         var unavailable = new List<UnavailableSection>();
-        var hasPageInfo = ReadStrings(conn, DiagnosticMarker + """
-
+        var hasPageInfo = ReadDiagnosticStrings(conn, """
             SELECT N'dm_db_page_info' WHERE OBJECT_ID('sys.dm_db_page_info') IS NOT NULL;
             """).Count > 0;
 
@@ -266,6 +291,7 @@ public sealed partial class SchemaReader
         int databaseId;
         string databaseName;
         var requests = new List<ActiveRequest>();
+        // No name is read here: OBJECT_NAME waits on a module an ALTER holds, which would hold up the whole list.
         using (var cmd = CreateDiagnosticCommand(conn, $"""
             SELECT CONVERT(varchar(40), SYSDATETIMEOFFSET(), 126), DB_ID(), DB_NAME();
             SELECT r.session_id, r.request_id, r.status, r.command, r.start_time, r.total_elapsed_time, r.cpu_time,
@@ -275,7 +301,7 @@ public sealed partial class SchemaReader
                    r.granted_query_memory, r.percent_complete,
                    CONVERT(varchar(18), r.query_hash, 1), CONVERT(varchar(18), r.query_plan_hash, 1),
                    CONVERT(varchar(130), r.plan_handle, 1), r.statement_start_offset, r.statement_end_offset,
-                   m.objectid, OBJECT_SCHEMA_NAME(m.objectid, m.dbid), OBJECT_NAME(m.objectid, m.dbid),
+                   m.objectid, m.dbid,
                    LEFT(t.stmt, {ListedTextLength}), LEN(t.stmt),
                    s.login_name, s.host_name, s.program_name, pv.variant_id
             FROM sys.dm_exec_requests r
@@ -299,24 +325,29 @@ public sealed partial class SchemaReader
             while (reader.Read())
             {
                 object? Value(int i) => reader.IsDBNull(i) ? null : reader.GetValue(i);
+                int? Int(int i) => reader.IsDBNull(i) ? null : Convert.ToInt32(reader.GetValue(i), CultureInfo.InvariantCulture);
                 var sessionId = Convert.ToInt32(reader.GetValue(0), CultureInfo.InvariantCulture);
                 var requestId = Convert.ToInt32(reader.GetValue(1), CultureInfo.InvariantCulture);
-                var blocking = reader.IsDBNull(15) ? 0 : Convert.ToInt32(reader.GetValue(15), CultureInfo.InvariantCulture);
+                var blocking = Int(15) ?? 0;
                 var elapsed = reader.IsDBNull(5) ? 0 : Convert.ToInt64(reader.GetValue(5), CultureInfo.InvariantCulture);
                 var percent = reader.IsDBNull(21) ? 0 : Convert.ToDouble(reader.GetValue(21), CultureInfo.InvariantCulture);
                 var memoryPages = reader.IsDBNull(20) ? (long?)null : Convert.ToInt64(reader.GetValue(20), CultureInfo.InvariantCulture);
+                var moduleId = Int(27);
+                if (moduleId == 0) moduleId = null;
 
-                requests.Add(new ActiveRequest(sessionId, blocking == sessionId ? 0 : blocking, elapsed, new Dictionary<string, object?>
+                requests.Add(new ActiveRequest(sessionId, requestId, blocking == sessionId ? 0 : blocking, elapsed, moduleId, Int(28),
+                    new Dictionary<string, object?>
                 {
                     ["session_id"] = sessionId,
                     ["request_id"] = requestId == 0 ? null : requestId,
                     ["status"] = Value(2),
                     ["command"] = Value(3),
-                    ["object"] = QualifiedName(reader, 28, 29),
+                    // Named below, in a step of its own.
+                    ["object"] = null,
                     ["object_id"] = ModuleId(reader, 27),
-                    ["query_variant_id"] = Value(35),
-                    ["statement_text"] = Value(30),
-                    ["statement_text_length"] = Value(31),
+                    ["query_variant_id"] = Value(34),
+                    ["statement_text"] = Value(29),
+                    ["statement_text_length"] = Value(30),
                     ["start_time"] = Value(4),
                     ["elapsed_ms"] = elapsed,
                     ["cpu_ms"] = Value(6),
@@ -340,9 +371,9 @@ public sealed partial class SchemaReader
                     ["plan_handle"] = Value(24),
                     ["statement_start_offset"] = reader.IsDBNull(24) ? null : Value(25),
                     ["statement_end_offset"] = reader.IsDBNull(24) ? null : Value(26),
-                    ["login_name"] = Value(32),
-                    ["host_name"] = Value(33),
-                    ["program_name"] = Value(34)
+                    ["login_name"] = Value(31),
+                    ["host_name"] = Value(32),
+                    ["program_name"] = Value(33)
                 }));
             }
         }
@@ -352,34 +383,44 @@ public sealed partial class SchemaReader
         var waits = TrySection(conn, "waiting_tasks", unavailable, () => ReadWaitingTasks(conn));
         var blockerOf = ReadBlockingEdges(conn);
         if (waits is not null)
-            foreach (var wait in waits.Where(w => w.BlockingSessionId is { } b && b != w.SessionId))
+            foreach (var wait in waits.Where(w => w.BlockingSessionId is { } b && b != w.SessionId && IsBlocker(b)))
                 blockerOf.TryAdd(wait.SessionId, wait.BlockingSessionId!.Value);
 
+        // A request is blocked by what its own tasks wait on: the requests of a MARS session wait apart.
+        var blocked = new HashSet<ActiveRequest>(ReferenceEqualityComparer.Instance);
         foreach (var request in requests)
         {
-            if (request.BlockingSessionId == 0 && blockerOf.TryGetValue(request.SessionId, out var taskBlocker))
-                request.Fields["blocking_session_id"] = taskBlocker;
-            var described = waits?.Where(w => w.SessionId == request.SessionId)
+            var described = waits?.Where(w => w.SessionId == request.SessionId && (w.RequestId ?? request.RequestId) == request.RequestId)
                 .OrderByDescending(w => w.BlockingSessionId is { } b && b != w.SessionId)
                 .ThenByDescending(w => w.WaitMs)
                 .FirstOrDefault();
+            var blocker = request.BlockingSessionId;
+            // A parallel request waits on its workers while one of them waits on another session: that worker's blocker.
+            if (!IsBlocker(blocker) && described?.BlockingSessionId is { } taskBlocker && taskBlocker != request.SessionId
+                && IsBlocker(taskBlocker))
+            {
+                blocker = taskBlocker;
+                request.Fields["blocking_session_id"] = taskBlocker;
+            }
+            if (IsBlocker(blocker)) blocked.Add(request);
             if (described?.ResourceDescription is { Length: > 0 } description)
                 request.Fields["wait_resource_description"] = description;
-            // A parallel request waits on its workers while one of them waits on another session: that worker's wait.
+            // That worker's wait, too.
             if (described?.WaitType is { Length: > 0 } taskWait && taskWait != request.Fields["wait_type"] as string)
                 request.Fields["task_wait_type"] = taskWait;
         }
 
         var (chains, headOf, members) = BuildBlockingChains(blockerOf, requests.Select(r => r.SessionId).Distinct());
+        bool IsBlocked(ActiveRequest request) => blocked.Contains(request) && headOf.ContainsKey(request.SessionId);
         var shown = requests.Take(top).ToList();
         foreach (var request in shown)
-            if (headOf.TryGetValue(request.SessionId, out var head)) request.Fields["head_blocker_session_id"] = head;
+            if (IsBlocked(request)) request.Fields["head_blocker_session_id"] = headOf[request.SessionId];
 
         var shownSessions = shown.Select(r => r.SessionId).ToHashSet();
         var blockerIds = members.Where(id => id > 0 && !shownSessions.Contains(id)).Order().ToList();
         // A blocker can be in another database, whose state this call does not control: one in transition fails the
         // read of its text (error 952), which costs the blockers' details and not the rest.
-        List<Dictionary<string, object?>> blockers = blockerIds.Count == 0
+        List<Blocker> blockers = blockerIds.Count == 0
             ? []
             : TrySection(conn, "blockers", unavailable, () => ReadBlockers(conn, blockerIds, unavailable)) ?? [];
 
@@ -391,17 +432,34 @@ public sealed partial class SchemaReader
             foreach (var request in shown)
                 if (starts.TryGetValue(request.SessionId, out var begun)) request.Fields["transaction_begin_time"] = begun;
             foreach (var blocker in blockers)
-                if (starts.TryGetValue((int)blocker["session_id"]!, out var begun)) blocker["transaction_begin_time"] = begun;
+                if (starts.TryGetValue(blocker.SessionId, out var begun)) blocker.Fields["transaction_begin_time"] = begun;
         }
 
+        // The procedures, functions and triggers that the requests and the blockers run.
+        var running = shown.Where(r => r.ModuleId is not null && r.ModuleDatabaseId is not null)
+            .Select(r => (r.Fields, Id: (DatabaseId: r.ModuleDatabaseId!.Value, ObjectId: r.ModuleId!.Value)))
+            .Concat(blockers.Where(b => b.ModuleId is not null && b.ModuleDatabaseId is not null)
+                .Select(b => (b.Fields, Id: (DatabaseId: b.ModuleDatabaseId!.Value, ObjectId: b.ModuleId!.Value))))
+            .ToList();
+        var hiddenModules = false;
+        if (running.Count > 0
+            && TrySection(conn, "object_names", unavailable,
+                () => ReadObjectNames(conn, running.Select(r => r.Id).Distinct().ToList())) is { } moduleNames)
+            foreach (var (fields, id) in running)
+                if (moduleNames.GetValueOrDefault(id) is { } name) fields["object"] = name;
+                else hiddenModules = true;
+
+        // Last, since its page lookup may leave the connection broken.
         NameWaitResources(conn, databaseId, shown, hasPageInfo, unavailable);
 
         static long WaitMs(ActiveRequest request) =>
             request.Fields.TryGetValue("wait_ms", out var wait) && wait is not null ? Convert.ToInt64(wait, CultureInfo.InvariantCulture) : 0;
 
         var notes = new List<string> { RequestTimesNote };
-        if (blockers.Any(b => b.ContainsKey("last_batch_text") || (b.TryGetValue("status", out var status) && status as string == "sleeping")))
+        if (blockers.Any(b => b.Fields.ContainsKey("last_batch_text")
+                              || (b.Fields.TryGetValue("status", out var status) && status as string == "sleeping")))
             notes.Add(IdleBlockerNote);
+        if (hiddenModules) notes.Add(HiddenModuleNameNote);
         if (requests.Count > shown.Count)
             notes.Add($"Only the {shown.Count} longest-running of {requests.Count} requests are listed; the blocking chains "
                       + "cover them all, and the blockers not listed are under 'blockers'.");
@@ -411,7 +469,7 @@ public sealed partial class SchemaReader
             ["server_time"] = serverTime,
             ["database"] = databaseName,
             ["request_count"] = requests.Count,
-            ["blocked_count"] = requests.Count(r => headOf.ContainsKey(r.SessionId)),
+            ["blocked_count"] = requests.Count(IsBlocked),
             ["requests_shown"] = shown.Count,
             ["truncated"] = requests.Count > shown.Count,
             ["requests"] = shown.Select(r => Compact(r.Fields)).ToList(),
@@ -426,12 +484,13 @@ public sealed partial class SchemaReader
                 ["blocked_session_ids"] = c.Blocked,
                 ["longest_wait_ms"] = requests.Where(r => c.Blocked.Contains(r.SessionId)).Select(WaitMs).DefaultIfEmpty(0).Max()
             })).ToList(),
-            ["blockers"] = blockers.Select(Compact).ToList(),
+            ["blockers"] = blockers.Select(b => Compact(b.Fields)).ToList(),
             ["notes"] = notes
         };
         if (unavailable.Count > 0)
         {
-            var visibility = Visibility(UnavailableNotes(unavailable, ServerStateSectionNote), unavailable.Any(u => u.Denied));
+            // The server permission was checked before any section was read, so check_permissions cannot help.
+            var visibility = Visibility(UnavailableNotes(unavailable, RefusedSectionNote), permissionsCanHelp: false);
             visibility["unavailable"] = unavailable;
             result["visibility"] = visibility;
         }
@@ -439,14 +498,16 @@ public sealed partial class SchemaReader
         return JsonSerializer.Serialize(result);
     }
 
-    /// <summary>A task waiting, as sys.dm_os_waiting_tasks shows it.</summary>
-    private sealed record WaitingTask(int SessionId, int? BlockingSessionId, long WaitMs, string? ResourceDescription, string? WaitType);
+    /// <summary>A task waiting, as sys.dm_os_waiting_tasks shows it, with the request it works for (sys.dm_os_tasks).</summary>
+    private sealed record WaitingTask(
+        int SessionId, int? RequestId, int? BlockingSessionId, long WaitMs, string? ResourceDescription, string? WaitType);
 
     private List<WaitingTask> ReadWaitingTasks(SqlConnection conn)
     {
         using var cmd = CreateDiagnosticCommand(conn, """
-            SELECT wt.session_id, wt.blocking_session_id, wt.wait_duration_ms, wt.resource_description, wt.wait_type
+            SELECT wt.session_id, t.request_id, wt.blocking_session_id, wt.wait_duration_ms, wt.resource_description, wt.wait_type
             FROM sys.dm_os_waiting_tasks wt
+            LEFT JOIN sys.dm_os_tasks t ON t.task_address = wt.waiting_task_address
             WHERE wt.session_id IS NOT NULL;
             """);
         var tasks = new List<WaitingTask>();
@@ -455,19 +516,24 @@ public sealed partial class SchemaReader
             tasks.Add(new WaitingTask(
                 Convert.ToInt32(reader.GetValue(0), CultureInfo.InvariantCulture),
                 reader.IsDBNull(1) ? null : Convert.ToInt32(reader.GetValue(1), CultureInfo.InvariantCulture),
-                reader.IsDBNull(2) ? 0 : Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture),
-                reader.IsDBNull(3) ? null : reader.GetString(3),
-                reader.IsDBNull(4) ? null : reader.GetString(4)));
+                reader.IsDBNull(2) ? null : Convert.ToInt32(reader.GetValue(2), CultureInfo.InvariantCulture),
+                reader.IsDBNull(3) ? 0 : Convert.ToInt64(reader.GetValue(3), CultureInfo.InvariantCulture),
+                reader.IsDBNull(4) ? null : reader.GetString(4),
+                reader.IsDBNull(5) ? null : reader.GetString(5)));
         return tasks;
     }
 
-    /// <summary>Each blocked request on the server, by its session, and the session SQL Server says blocks it.</summary>
+    /// <summary>
+    /// Each blocked request on the server, by its session, and what SQL Server says blocks it: a session, or -2 or -3 for
+    /// a transaction it cannot tie to one. A latch wait whose owner it cannot name (-4, -5) blocks no one by itself.
+    /// </summary>
     private Dictionary<int, int> ReadBlockingEdges(SqlConnection conn)
     {
         using var cmd = CreateDiagnosticCommand(conn, """
             SELECT r.session_id, r.blocking_session_id
             FROM sys.dm_exec_requests r
-            WHERE r.blocking_session_id <> 0 AND r.blocking_session_id <> r.session_id
+            WHERE r.blocking_session_id <> r.session_id
+              AND (r.blocking_session_id > 0 OR r.blocking_session_id IN (-2, -3))
             ORDER BY r.session_id, r.request_id;
             """);
         var edges = new Dictionary<int, int>();
@@ -482,16 +548,16 @@ public sealed partial class SchemaReader
     /// The sessions on a chain that the list does not show: the head and whoever stands between, wherever they are,
     /// with what they run, or the last batch they sent when they run nothing. A session that ended since is left out.
     /// </summary>
-    private List<Dictionary<string, object?>> ReadBlockers(SqlConnection conn, List<int> sessionIds, List<UnavailableSection> unavailable)
+    private List<Blocker> ReadBlockers(SqlConnection conn, List<int> sessionIds, List<UnavailableSection> unavailable)
     {
         var ids = string.Join(", ", sessionIds.Select(id => id.ToString(CultureInfo.InvariantCulture)));
-        var blockers = new List<Dictionary<string, object?>>();
+        var blockers = new List<Blocker>();
         using (var cmd = CreateDiagnosticCommand(conn, $"""
             SELECT s.session_id, s.is_user_process, s.status, DB_NAME(s.database_id), s.login_name, s.host_name, s.program_name,
                    s.open_transaction_count, s.last_request_start_time, s.last_request_end_time,
                    r.status, r.command, r.start_time, r.total_elapsed_time, r.wait_type, r.wait_time, r.wait_resource,
                    r.blocking_session_id,
-                   OBJECT_SCHEMA_NAME(st.objectid, st.dbid), OBJECT_NAME(st.objectid, st.dbid),
+                   st.objectid, st.dbid,
                    LEFT(t.stmt, {ListedTextLength}), LEN(t.stmt),
                    CONVERT(varchar(130), r.plan_handle, 1), r.statement_start_offset, r.statement_end_offset
             FROM sys.dm_exec_sessions s
@@ -506,10 +572,13 @@ public sealed partial class SchemaReader
             while (reader.Read())
             {
                 object? Value(int i) => reader.IsDBNull(i) ? null : reader.GetValue(i);
+                int? Int(int i) => reader.IsDBNull(i) ? null : Convert.ToInt32(reader.GetValue(i), CultureInfo.InvariantCulture);
                 var sessionId = Convert.ToInt32(reader.GetValue(0), CultureInfo.InvariantCulture);
-                var blocking = reader.IsDBNull(17) ? 0 : Convert.ToInt32(reader.GetValue(17), CultureInfo.InvariantCulture);
+                var blocking = Int(17) ?? 0;
                 var running = !reader.IsDBNull(11);
-                blockers.Add(new Dictionary<string, object?>
+                var moduleId = running ? Int(18) : null;
+                if (moduleId == 0) moduleId = null;
+                blockers.Add(new Blocker(sessionId, moduleId, running ? Int(19) : null, new Dictionary<string, object?>
                 {
                     ["session_id"] = sessionId,
                     ["system_session"] = reader.GetBoolean(1) ? null : true,
@@ -529,25 +598,27 @@ public sealed partial class SchemaReader
                     ["wait_ms"] = reader.IsDBNull(14) ? null : Value(15),
                     ["wait_resource"] = reader.IsDBNull(16) || reader.GetString(16).Trim().Length == 0 ? null : reader.GetString(16).Trim(),
                     ["blocking_session_id"] = blocking == 0 || blocking == sessionId ? null : blocking,
-                    ["object"] = running ? QualifiedName(reader, 18, 19) : null,
+                    // Named in a step of its own.
+                    ["object"] = null,
+                    ["object_id"] = moduleId,
                     ["statement_text"] = running ? Value(20) : null,
                     ["statement_text_length"] = running ? Value(21) : null,
                     ["plan_handle"] = running ? Value(22) : null,
                     ["statement_start_offset"] = running && !reader.IsDBNull(22) ? Value(23) : null,
                     ["statement_end_offset"] = running && !reader.IsDBNull(22) ? Value(24) : null
-                });
+                }));
             }
         }
 
         // A session that runs nothing has no statement; the last batch it sent is the best clue to what holds the locks.
-        var idle = blockers.Where(b => b["command"] is null).Select(b => (int)b["session_id"]!).ToList();
+        var idle = blockers.Where(b => b.Fields["command"] is null).Select(b => b.SessionId).ToList();
         if (idle.Count > 0
             && TrySection(conn, "last_batch_text", unavailable, () => ReadLastBatches(conn, idle)) is { } batches)
             foreach (var blocker in blockers)
-                if (batches.TryGetValue((int)blocker["session_id"]!, out var batch))
+                if (batches.TryGetValue(blocker.SessionId, out var batch))
                 {
-                    blocker["last_batch_text"] = batch.Text;
-                    blocker["last_batch_text_length"] = batch.Length;
+                    blocker.Fields["last_batch_text"] = batch.Text;
+                    blocker.Fields["last_batch_text_length"] = batch.Length;
                 }
 
         return blockers;
@@ -592,8 +663,9 @@ public sealed partial class SchemaReader
     /// <summary>
     /// Names the table and index each shown request waits on: by the partition or object of the lock, as the waiting
     /// task's description or wait_resource gives it, where that is in this database; otherwise, from SQL Server 2019, by
-    /// the header of the page it is on, in any database. Best effort: a section SQL Server refuses leaves the resource
-    /// as SQL Server wrote it.
+    /// the header of the page it is on, in any database the login can open. Best effort: a section SQL Server refuses,
+    /// or that a lock holds up past <see cref="MetadataLockTimeoutMs"/>, leaves the resource as SQL Server wrote it. The
+    /// page lookup comes last, and may leave the connection broken: nothing may read from it afterwards.
     /// </summary>
     private void NameWaitResources(
         SqlConnection conn, int databaseId, List<ActiveRequest> shown, bool hasPageInfo, List<UnavailableSection> unavailable)
@@ -609,7 +681,7 @@ public sealed partial class SchemaReader
                    ?? candidates.FirstOrDefault(c => c is { OnPage: true });
         }
 
-        var resolved = shown.Select(r => (Request: r, Resource: Resolve(r))).Where(x => x.Resource is not null).ToList();
+        var resolved = shown.Select((r, i) => (Request: r, Key: i, Resource: Resolve(r))).Where(x => x.Resource is not null).ToList();
         var cataloged = resolved.Where(x => x.Resource!.InCatalog && x.Resource.DatabaseId == databaseId).ToList();
         var hobts = cataloged.Where(x => x.Resource!.HobtId is not null).Select(x => x.Resource!.HobtId!.Value).Distinct().ToList();
         var objects = cataloged.Where(x => x.Resource!.HobtId is null).Select(x => x.Resource!.ObjectId!.Value).Distinct().ToList();
@@ -617,7 +689,7 @@ public sealed partial class SchemaReader
         {
             var names = TrySection(conn, "wait_objects", unavailable, () => ReadResourceNames(conn, hobts, objects));
             if (names is not null)
-                foreach (var (request, resource) in cataloged)
+                foreach (var (request, _, resource) in cataloged)
                 {
                     var key = resource!.HobtId is { } hobt ? ("H", hobt) : ("O", (long)resource.ObjectId!.Value);
                     if (!names.TryGetValue(key, out var name)) continue;
@@ -629,11 +701,20 @@ public sealed partial class SchemaReader
         var pageWaits = resolved.Where(x => !(x.Resource!.InCatalog && x.Resource.DatabaseId == databaseId)).ToList();
         if (!hasPageInfo || pageWaits.Count == 0) return;
 
-        var pages = TrySection(conn, "wait_pages", unavailable,
-            () => ReadPageObjects(conn, pageWaits.Select(x => (x.Request.SessionId, x.Resource!)).ToList()));
-        if (pages is null) return;
-        foreach (var request in shown)
-            if (pages.TryGetValue(request.SessionId, out var page))
+        // The lookup's short timeout makes SqlClient cancel it, and a cancellation SQL Server does not acknowledge, as
+        // while the page's read is stalled, breaks the connection; this being the last read, that costs the pages alone.
+        Dictionary<int, (string? Object, string? Index, string? PageType)> pages;
+        try
+        {
+            pages = ReadPageObjects(conn, pageWaits.Select(x => (x.Key, x.Resource!)).ToList());
+        }
+        catch (SqlException ex)
+        {
+            unavailable.Add(UnavailableSection.From("wait_pages", ex));
+            return;
+        }
+        foreach (var (request, key, _) in pageWaits)
+            if (pages.TryGetValue(key, out var page))
             {
                 request.Fields["wait_object"] = page.Object;
                 if (page.Index is not null) request.Fields["wait_index"] = page.Index;
@@ -641,6 +722,11 @@ public sealed partial class SchemaReader
             }
     }
 
+    /// <summary>
+    /// The table and index of each partition and object a lock wait is on, in this database. The catalog views wait on
+    /// the schema lock that DDL on the table holds or waits for, so the batch gives up after
+    /// <see cref="MetadataLockTimeoutMs"/>.
+    /// </summary>
     private Dictionary<(string Kind, long Id), (string? Object, string? Index)> ReadResourceNames(
         SqlConnection conn, List<long> hobts, List<int> objects)
     {
@@ -659,7 +745,7 @@ public sealed partial class SchemaReader
                 WHERE o.object_id IN ({string.Join(", ", objects.Select(o => o.ToString(CultureInfo.InvariantCulture)))})
                 """);
 
-        using var cmd = CreateDiagnosticCommand(conn, string.Join("\nUNION ALL\n", sql) + ";");
+        using var cmd = CreateDiagnosticCommand(conn, WithLockTimeout(string.Join("\nUNION ALL\n", sql) + ";"));
         var names = new Dictionary<(string Kind, long Id), (string? Object, string? Index)>();
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
@@ -669,28 +755,44 @@ public sealed partial class SchemaReader
     }
 
     /// <summary>
-    /// The object, index and type of the page each session waits on, by sys.dm_db_page_info (SQL Server 2019 and later).
-    /// The function latches the page it reads, which a page latch wait means someone holds, so it is given a few seconds
-    /// rather than the command timeout. Its 'DETAILED' mode is the one that fills page_type_desc, which 'LIMITED'
-    /// leaves NULL (measured on SQL Server 2025). The numbers in the batch are those parsed out of SQL Server's own
-    /// text, as integers, never text from a caller.
+    /// The object, index and type of the page each wait is on, by sys.dm_db_page_info (SQL Server 2019 and later), under
+    /// the key <paramref name="waits"/> gives it. The function latches the page it reads, which a page latch wait means
+    /// someone holds, so it is given a few seconds rather than the command timeout, and its names a lock timeout. Its
+    /// 'DETAILED' mode is the one that fills page_type_desc, which 'LIMITED' leaves NULL (measured on SQL Server 2025).
+    /// Only the pages of databases the login can open are read: for any other the function fails with error 916, and
+    /// one such page would fail the whole batch (measured on SQL Server 2025). The numbers in the batch are those parsed
+    /// out of SQL Server's own text, as integers, never text from a caller.
     /// </summary>
     internal Dictionary<int, (string? Object, string? Index, string? PageType)> ReadPageObjects(
-        SqlConnection conn, List<(int SessionId, WaitResource Resource)> waits)
+        SqlConnection conn, List<(int Key, WaitResource Resource)> waits)
     {
-        var rows = string.Join(", ", waits.Where(w => w.Resource.OnPage).Select(w => string.Create(CultureInfo.InvariantCulture,
-            $"({w.SessionId}, {w.Resource.DatabaseId}, {w.Resource.FileId}, {w.Resource.PageId})")));
         var pages = new Dictionary<int, (string? Object, string? Index, string? PageType)>();
+        var onPage = waits.Where(w => w.Resource.OnPage).ToList();
+        if (onPage.Count == 0) return pages;
+
+        var databases = string.Join(", ", onPage.Select(w => w.Resource.DatabaseId).Distinct()
+            .Select(id => id.ToString(CultureInfo.InvariantCulture)));
+        var open = new HashSet<int>();
+        using (var check = CreateDiagnosticCommand(conn, $"""
+            SELECT d.database_id
+            FROM sys.databases d
+            WHERE d.database_id IN ({databases}) AND d.state = 0 AND HAS_DBACCESS(d.name) = 1;
+            """))
+        using (var opened = check.ExecuteReader())
+            while (opened.Read()) open.Add(opened.GetInt32(0));
+
+        var rows = string.Join(", ", onPage.Where(w => open.Contains(w.Resource.DatabaseId)).Select(w => string.Create(
+            CultureInfo.InvariantCulture, $"({w.Key}, {w.Resource.DatabaseId}, {w.Resource.FileId}, {w.Resource.PageId})")));
         if (rows.Length == 0) return pages;
 
-        using var cmd = CreateDiagnosticCommand(conn, $"""
-            SELECT v.session_id, OBJECT_SCHEMA_NAME(pi.object_id, pi.database_id), OBJECT_NAME(pi.object_id, pi.database_id),
+        using var cmd = CreateDiagnosticCommand(conn, WithLockTimeout($"""
+            SELECT v.page_key, OBJECT_SCHEMA_NAME(pi.object_id, pi.database_id), OBJECT_NAME(pi.object_id, pi.database_id),
                    CASE WHEN pi.database_id = DB_ID()
                         THEN (SELECT i.name FROM sys.indexes i WHERE i.object_id = pi.object_id AND i.index_id = pi.index_id) END,
                    pi.page_type_desc
-            FROM (VALUES {rows}) v (session_id, database_id, file_id, page_id)
+            FROM (VALUES {rows}) v (page_key, database_id, file_id, page_id)
             CROSS APPLY sys.dm_db_page_info(v.database_id, v.file_id, v.page_id, 'DETAILED') pi;
-            """);
+            """));
         cmd.CommandTimeout = PageLookupTimeoutSeconds;
         using var reader = cmd.ExecuteReader();
         while (reader.Read())

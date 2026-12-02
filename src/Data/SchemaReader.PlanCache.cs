@@ -27,9 +27,10 @@ namespace Elekto.Mcp.Sql.Data;
 /// which sys.dm_exec_sql_text leaves NULL (measured on SQL Server 2019 and 2025). Reading that attribute for
 /// every statement of a cache of 40,000 took 0.15 s on SQL Server 2025, and the whole list under a second
 /// with a text_pattern. No plan is read for the list: each statement comes with its plan_handle and offsets,
-/// which get_query_plan_summary takes. The batches this server sends to read the cache, the sessions and its
-/// permissions run in the same database and are cached under it; they start with <see cref="DiagnosticMarker"/>,
-/// and the list leaves them out.
+/// which get_query_plan_summary takes. The batches the plan cache and activity tools send, and the permission
+/// check every tool runs first, run in the same database and are cached under it; they start with
+/// <see cref="DiagnosticMarker"/>, and the list leaves them out. Other tools' queries, the Query Store tools' or
+/// check_permissions' among them, are listed as any other statement.
 /// </para>
 /// <para>
 /// From SQL Server 2022 a statement whose best plan depends on its parameter values can run as variants (parameter
@@ -64,8 +65,48 @@ public sealed partial class SchemaReader
     /// </summary>
     internal const string DiagnosticMarker = "/* elekto-mcp-sql: diagnostics */";
 
-    /// <summary>A command for a batch of this server's own diagnostics, which find_cached_queries leaves out.</summary>
-    private SqlCommand CreateDiagnosticCommand(SqlConnection conn, string sql) => CreateCommand(conn, DiagnosticMarker + "\n" + sql);
+    /// <summary>
+    /// A command for a batch of this server's own diagnostics, which find_cached_queries leaves out. It always carries a
+    /// parameter, so that SqlClient sends it through sp_executesql: in a database with PARAMETERIZATION FORCED, SQL Server
+    /// caches each statement of a plain batch as a parameterized statement of its own, whose text drops the marker, but
+    /// leaves a batch the client parameterized as it is (measured on SQL Server 2025). A SET inside it, such as
+    /// <see cref="WithLockTimeout"/>'s, lasts for that batch alone.
+    /// </summary>
+    private SqlCommand CreateDiagnosticCommand(SqlConnection conn, string sql)
+    {
+        var cmd = CreateCommand(conn, DiagnosticMarker + "\n" + sql);
+        cmd.Parameters.Add(new SqlParameter("@diagnostics", SqlDbType.Bit) { Value = true });
+        return cmd;
+    }
+
+    /// <summary>The first column of each row a diagnostic batch returns, as text.</summary>
+    private List<string> ReadDiagnosticStrings(SqlConnection conn, string sql)
+    {
+        using var cmd = CreateDiagnosticCommand(conn, sql);
+        using var reader = cmd.ExecuteReader();
+        var values = new List<string>();
+        while (reader.Read())
+            if (!reader.IsDBNull(0)) values.Add(reader.GetString(0));
+        return values;
+    }
+
+    /// <summary>
+    /// How long a read of names or of a plan waits for a lock. OBJECT_NAME, OBJECT_SCHEMA_NAME, the catalog views and
+    /// sys.dm_exec_text_query_plan take schema stability locks, at every isolation level, which queue behind DDL: an ALTER
+    /// left open in a transaction, or one that waits for its own lock behind an idle session (measured on SQL Server
+    /// 2025). Without a limit they wait the whole command timeout, during the very incident get_active_requests is for.
+    /// </summary>
+    private const int MetadataLockTimeoutMs = 2000;
+
+    /// <summary>Error 1222: the lock request time out period, <see cref="MetadataLockTimeoutMs"/>, was exceeded.</summary>
+    private const int LockTimeoutError = 1222;
+
+    /// <summary>
+    /// <paramref name="sql"/>, run with <see cref="MetadataLockTimeoutMs"/> as its lock timeout: a lock held longer fails
+    /// the statement with error 1222. Inside a diagnostic command the setting ends with the batch.
+    /// </summary>
+    private static string WithLockTimeout(string sql) =>
+        string.Create(CultureInfo.InvariantCulture, $"SET LOCK_TIMEOUT {MetadataLockTimeoutMs};\n{sql}");
 
     private const string PlanCacheNote =
         "The plan cache holds the plans SQL Server keeps in memory now, and each statement's figures count from when "
@@ -84,9 +125,17 @@ public sealed partial class SchemaReader
     private const string NoSpillsNote =
         "This server's plan cache has no spill counts, which came with SQL Server 2017 CU3, so the spill fields are null.";
 
-    private const string ServerStateSectionNote =
-        "SQL Server refused a section that reads server DMVs, which need VIEW SERVER STATE (or, from SQL Server 2022, VIEW "
-        + "SERVER PERFORMANCE STATE); 'unavailable' names it with SQL Server's error.";
+    /// <summary>
+    /// The note for a section SQL Server refused after the server permission was checked: something check_permissions
+    /// does not see refused it, so the answer carries no hint to call it.
+    /// </summary>
+    private const string RefusedSectionNote =
+        "SQL Server refused a section although this login holds the server permission it needs, for a reason "
+        + "check_permissions does not see, such as a DENY on a single view; 'unavailable' names it with SQL Server's error.";
+
+    private const string HiddenModuleNameNote =
+        "A module shown by its object_id alone is one SQL Server hides from this login: without VIEW DEFINITION on the "
+        + "module's database, it names only the procedures, functions and triggers the login holds a permission on.";
 
     private const string VariantNote =
         "A statement with query_variant_id is a variant: for a statement whose best plan depends on its parameter values, "
@@ -124,7 +173,8 @@ public sealed partial class SchemaReader
     /// <param name="Granted">The login holds VIEW SERVER STATE, or from SQL Server 2022 VIEW SERVER PERFORMANCE STATE.</param>
     /// <param name="DeniedTo">
     /// The principals in the login's token, itself and its server roles, to which one of the permissions that give
-    /// it is denied: VIEW SERVER PERFORMANCE STATE, VIEW SERVER STATE, which implies it, or CONTROL SERVER.
+    /// it is denied: VIEW SERVER PERFORMANCE STATE, VIEW SERVER STATE, which implies it, ALTER SERVER STATE, which
+    /// implies that, or CONTROL SERVER.
     /// </param>
     /// <param name="Login">The login, which a server permission is granted to.</param>
     internal sealed record ServerStateAccess(bool Granted, IReadOnlyList<string> DeniedTo, string Login, int MajorVersion)
@@ -137,9 +187,10 @@ public sealed partial class SchemaReader
 
     /// <summary>
     /// Whether the login may read the server's state, and the DENY that refuses it, if one does. A DENY of VIEW SERVER
-    /// STATE refuses VIEW SERVER PERFORMANCE STATE too, and one of VIEW SERVER PERFORMANCE STATE refuses the DMVs to a
-    /// login that holds VIEW SERVER STATE (both measured on SQL Server 2025). A login sees in sys.server_permissions the
-    /// rows of the principals in its own token, server roles included.
+    /// STATE refuses VIEW SERVER PERFORMANCE STATE too, one of VIEW SERVER PERFORMANCE STATE refuses the DMVs to a
+    /// login that holds VIEW SERVER STATE, and one of ALTER SERVER STATE, which covers VIEW SERVER STATE, refuses them
+    /// as well (all measured on SQL Server 2025). A login sees in sys.server_permissions the rows of the principals in
+    /// its own token, server roles included.
     /// </summary>
     internal ServerStateAccess ReadServerStateAccess(SqlConnection conn)
     {
@@ -152,7 +203,8 @@ public sealed partial class SchemaReader
             FROM sys.server_permissions sp
             WHERE sp.class = 100
               AND sp.state = 'D'
-              AND sp.permission_name IN ('VIEW SERVER PERFORMANCE STATE', 'VIEW SERVER STATE', 'CONTROL SERVER')
+              AND sp.permission_name IN ('VIEW SERVER PERFORMANCE STATE', 'VIEW SERVER STATE', 'ALTER SERVER STATE',
+                                         'CONTROL SERVER')
               AND sp.grantee_principal_id IN (SELECT principal_id FROM sys.login_token)
             ORDER BY 1;
             """);
@@ -221,7 +273,9 @@ public sealed partial class SchemaReader
         var probe = ProbeAccess(conn);
         if (!probe.ReadServerState) throw MissingServerState(ReadServerStateAccess(conn), "Reading the plan cache");
 
-        var modules = objectName is null ? null : ResolveModules(conn, objectName, schema, probe.ViewDefinition);
+        var modules = objectName is null
+            ? null
+            : ResolveModules(conn, objectName, schema, probe.ViewDefinition, probe.ProductMajorVersion);
         var withSpills = DmvsWithSpills(conn);
         var unavailable = new List<UnavailableSection>();
 
@@ -232,11 +286,17 @@ public sealed partial class SchemaReader
             ? "s.total_spills, s.max_spills, s.last_spills"
             : "CAST(NULL AS bigint), CAST(NULL AS bigint), CAST(NULL AS bigint)";
 
+        // The statements are counted and ranked on their figures alone, and the text, which an IN list can make long, is
+        // read again for the rows the TOP keeps: carried along, it would go through the spool that COUNT(*) OVER () needs.
+        // The marker is compared in a binary collation, exact for it and far cheaper than the server's on every batch.
+        // OPTION (RECOMPILE) is looked for as whole words, in a case-insensitive collation whatever the server's.
         string serverTime;
+        int databaseId;
         var queries = new List<Dictionary<string, object?>>();
+        var moduleIds = new List<int?>();
         var matched = 0;
         using (var cmd = CreateDiagnosticCommand(conn, $"""
-            SELECT CONVERT(varchar(40), SYSDATETIMEOFFSET(), 126);
+            SELECT CONVERT(varchar(40), SYSDATETIMEOFFSET(), 126), DB_ID();
             WITH here AS (
                 SELECT qs.*
                 FROM sys.dm_exec_query_stats qs
@@ -246,19 +306,22 @@ public sealed partial class SchemaReader
                 WHERE pa.dbid = DB_ID()
             ),
             statements AS (
-                SELECT h.*, COALESCE(st.objectid, pv.object_id) AS objectid, pv.variant_id, t.stmt
+                SELECT h.*, COALESCE(st.objectid, pv.object_id) AS objectid, pv.variant_id
                 FROM here h
                 CROSS APPLY sys.dm_exec_sql_text(h.sql_handle) st
                 CROSS APPLY ({StatementTextSql("h", "st")}) t
                 OUTER APPLY ({PlanPerValueSql("t.stmt")}) pv
                 WHERE (@pattern IS NULL OR t.stmt LIKE @pattern)
-                  AND (st.text IS NULL OR st.text NOT LIKE @self)
+                  AND (st.text IS NULL OR st.text COLLATE Latin1_General_BIN2 NOT LIKE @self)
                   {objectFilter}
+            ),
+            listed AS (
+                SELECT TOP (@top) COUNT(*) OVER () AS matched, s.*
+                FROM statements s
+                ORDER BY {order.Sql}, s.last_execution_time DESC, s.plan_handle, s.statement_start_offset
             )
-            SELECT TOP (@top)
-                   COUNT(*) OVER (),
-                   OBJECT_SCHEMA_NAME(s.objectid), OBJECT_NAME(s.objectid), s.objectid,
-                   LEFT(s.stmt, {ListedTextLength}), LEN(s.stmt),
+            SELECT s.matched, s.objectid,
+                   LEFT(t.stmt, {ListedTextLength}), LEN(t.stmt),
                    CONVERT(varchar(130), s.plan_handle, 1), s.statement_start_offset, s.statement_end_offset,
                    CONVERT(varchar(18), s.query_hash, 1), CONVERT(varchar(18), s.query_plan_hash, 1),
                    s.creation_time, DATEDIFF(MINUTE, s.creation_time, GETDATE()), s.last_execution_time, s.plan_generation_num,
@@ -271,9 +334,12 @@ public sealed partial class SchemaReader
                    s.min_dop, s.max_dop, s.last_dop,
                    s.total_grant_kb, s.max_grant_kb, s.last_grant_kb, s.max_used_grant_kb,
                    {spills},
-                   CAST(CASE WHEN s.stmt LIKE N'%OPTION%(%RECOMPILE%)%' THEN 1 ELSE 0 END AS bit),
+                   CAST(CASE WHEN t.stmt COLLATE Latin1_General_100_CI_AS
+                                  LIKE N'%[^a-z0-9_]OPTION%[^a-z0-9_]RECOMPILE[^a-z0-9_]%' THEN 1 ELSE 0 END AS bit),
                    s.variant_id
-            FROM statements s
+            FROM listed s
+            OUTER APPLY sys.dm_exec_sql_text(s.sql_handle) st
+            OUTER APPLY ({StatementTextSql("s", "st")}) t
             ORDER BY {order.Sql}, s.last_execution_time DESC, s.plan_handle, s.statement_start_offset;
             """))
         {
@@ -284,64 +350,80 @@ public sealed partial class SchemaReader
             using var reader = cmd.ExecuteReader();
             reader.Read();
             serverTime = reader.GetString(0);
+            databaseId = Convert.ToInt32(reader.GetValue(1), CultureInfo.InvariantCulture);
             reader.NextResult();
             while (reader.Read())
             {
                 matched = reader.GetInt32(0);
                 long Long(int i) => reader.IsDBNull(i) ? 0 : Convert.ToInt64(reader.GetValue(i), CultureInfo.InvariantCulture);
                 long? Nullable(int i) => reader.IsDBNull(i) ? null : Convert.ToInt64(reader.GetValue(i), CultureInfo.InvariantCulture);
-                var executions = Long(15);
+                var executions = Long(13);
                 double? Average(long total, double scale = 1) => executions > 0 ? Math.Round(total * scale / executions, 2) : null;
                 const double Ms = 0.001;
 
+                moduleIds.Add(reader.IsDBNull(1) ? null : Convert.ToInt32(reader.GetValue(1), CultureInfo.InvariantCulture));
                 var query = new Dictionary<string, object?>
                 {
-                    ["object"] = QualifiedName(reader, 1, 2),
-                    ["object_id"] = ModuleId(reader, 3),
-                    ["statement_text"] = reader.IsDBNull(4) ? null : reader.GetString(4),
-                    ["statement_text_length"] = reader.IsDBNull(5) ? null : reader.GetValue(5),
-                    ["plan_handle"] = reader.GetString(6),
-                    ["statement_start_offset"] = reader.GetInt32(7),
-                    ["statement_end_offset"] = reader.GetInt32(8),
-                    ["query_hash"] = reader.IsDBNull(9) ? null : reader.GetString(9),
-                    ["query_plan_hash"] = reader.IsDBNull(10) ? null : reader.GetString(10),
-                    ["creation_time"] = reader.IsDBNull(11) ? null : reader.GetValue(11),
-                    ["plan_age_minutes"] = reader.IsDBNull(12) ? null : reader.GetValue(12),
-                    ["last_execution_time"] = reader.IsDBNull(13) ? null : reader.GetValue(13),
-                    ["plan_generation_num"] = Nullable(14),
+                    // Named below, in a step of its own.
+                    ["object"] = null,
+                    ["object_id"] = ModuleId(reader, 1),
+                    ["statement_text"] = reader.IsDBNull(2) ? null : reader.GetString(2),
+                    ["statement_text_length"] = reader.IsDBNull(3) ? null : reader.GetValue(3),
+                    ["plan_handle"] = reader.GetString(4),
+                    ["statement_start_offset"] = reader.GetInt32(5),
+                    ["statement_end_offset"] = reader.GetInt32(6),
+                    ["query_hash"] = reader.IsDBNull(7) ? null : reader.GetString(7),
+                    ["query_plan_hash"] = reader.IsDBNull(8) ? null : reader.GetString(8),
+                    ["creation_time"] = reader.IsDBNull(9) ? null : reader.GetValue(9),
+                    ["plan_age_minutes"] = reader.IsDBNull(10) ? null : reader.GetValue(10),
+                    ["last_execution_time"] = reader.IsDBNull(11) ? null : reader.GetValue(11),
+                    ["plan_generation_num"] = Nullable(12),
                     ["executions"] = executions,
-                    ["total_duration_ms"] = Math.Round(Long(16) * Ms, 2),
-                    ["avg_duration_ms"] = Average(Long(16), Ms),
-                    ["max_duration_ms"] = Math.Round(Long(17) * Ms, 2),
-                    ["last_duration_ms"] = Math.Round(Long(18) * Ms, 2),
-                    ["total_cpu_ms"] = Math.Round(Long(19) * Ms, 2),
-                    ["avg_cpu_ms"] = Average(Long(19), Ms),
-                    ["max_cpu_ms"] = Math.Round(Long(20) * Ms, 2),
-                    ["last_cpu_ms"] = Math.Round(Long(21) * Ms, 2),
-                    ["total_logical_reads"] = Long(22),
-                    ["avg_logical_reads"] = Average(Long(22)),
-                    ["max_logical_reads"] = Long(23),
-                    ["last_logical_reads"] = Long(24),
-                    ["total_physical_reads"] = Long(25),
-                    ["avg_physical_reads"] = Average(Long(25)),
-                    ["avg_rows"] = Average(Long(26)),
-                    ["last_rows"] = Nullable(27),
-                    ["min_dop"] = Nullable(28),
-                    ["max_dop"] = Nullable(29),
-                    ["last_dop"] = Nullable(30),
-                    ["avg_grant_kb"] = Average(Long(31)),
-                    ["max_grant_kb"] = Nullable(32),
-                    ["last_grant_kb"] = Nullable(33),
-                    ["max_used_grant_kb"] = Nullable(34),
-                    ["total_spill_pages"] = Nullable(35),
-                    ["max_spill_pages"] = Nullable(36),
-                    ["last_spill_pages"] = Nullable(37)
+                    ["total_duration_ms"] = Math.Round(Long(14) * Ms, 2),
+                    ["avg_duration_ms"] = Average(Long(14), Ms),
+                    ["max_duration_ms"] = Math.Round(Long(15) * Ms, 2),
+                    ["last_duration_ms"] = Math.Round(Long(16) * Ms, 2),
+                    ["total_cpu_ms"] = Math.Round(Long(17) * Ms, 2),
+                    ["avg_cpu_ms"] = Average(Long(17), Ms),
+                    ["max_cpu_ms"] = Math.Round(Long(18) * Ms, 2),
+                    ["last_cpu_ms"] = Math.Round(Long(19) * Ms, 2),
+                    ["total_logical_reads"] = Long(20),
+                    ["avg_logical_reads"] = Average(Long(20)),
+                    ["max_logical_reads"] = Long(21),
+                    ["last_logical_reads"] = Long(22),
+                    ["total_physical_reads"] = Long(23),
+                    ["avg_physical_reads"] = Average(Long(23)),
+                    ["avg_rows"] = Average(Long(24)),
+                    ["last_rows"] = Nullable(25),
+                    ["min_dop"] = Nullable(26),
+                    ["max_dop"] = Nullable(27),
+                    ["last_dop"] = Nullable(28),
+                    ["avg_grant_kb"] = Average(Long(29)),
+                    ["max_grant_kb"] = Nullable(30),
+                    ["last_grant_kb"] = Nullable(31),
+                    ["max_used_grant_kb"] = Nullable(32),
+                    ["total_spill_pages"] = Nullable(33),
+                    ["max_spill_pages"] = Nullable(34),
+                    ["last_spill_pages"] = Nullable(35)
                 };
-                if (reader.GetBoolean(38)) query["option_recompile"] = true;
-                if (!reader.IsDBNull(39)) query["query_variant_id"] = reader.GetInt32(39);
+                if (reader.GetBoolean(36)) query["option_recompile"] = true;
+                if (!reader.IsDBNull(37)) query["query_variant_id"] = reader.GetInt32(37);
                 queries.Add(query);
             }
         }
+
+        // The modules asked for are named already; the others are read in a step of their own, so that a module being
+        // altered in an open transaction costs its name rather than the list.
+        var names = modules?.ToDictionary(m => m.ObjectId, m => (string?)$"{m.Schema}.{m.Name}");
+        var listedModules = moduleIds.OfType<int>().Distinct().ToList();
+        if (names is null && listedModules.Count > 0)
+            names = TrySection(conn, "object_names", unavailable,
+                    () => ReadObjectNames(conn, listedModules.Select(id => (databaseId, id)).ToList()))
+                ?.ToDictionary(kv => kv.Key.ObjectId, kv => kv.Value);
+        if (names is not null)
+            for (var i = 0; i < queries.Count; i++)
+                if (moduleIds[i] is { } id && names.TryGetValue(id, out var name))
+                    queries[i]["object"] = name;
 
         var result = new Dictionary<string, object?>
         {
@@ -369,17 +451,39 @@ public sealed partial class SchemaReader
             if (modules.Any(m => m.Type == "IF"))
                 notes.Add("An inline table-valued function has no statements of its own in the plan cache: SQL Server expands "
                           + "it into each query that calls it, and those count where they run.");
-            var recompiled = modules.Where(m => m.Recompiled).Select(m => $"{m.Schema}.{m.Name}").ToList();
+            static List<string> Named(IEnumerable<ModuleRef> found) => found.Select(m => $"{m.Schema}.{m.Name}").ToList();
+            var recompiled = Named(modules.Where(m => m.Recompiled));
             if (recompiled.Count > 0)
                 notes.Add($"{string.Join(", ", recompiled)} {(recompiled.Count == 1 ? "is" : "are")} created WITH RECOMPILE: "
                           + "SQL Server compiles it at every run and caches no plan for it, so the plan cache never holds its "
                           + "statements. The Query Store records them where it is on: find_query_store_queries finds them.");
-            // With no statement listed, the module's own figures tell whether its plan is cached at all: SQL Server keeps
-            // none for a statement that calls a procedure or only handles variables. Unread, they leave it unsaid.
-            if (matched == 0 && moduleStats is not null)
+            var inlineable = Named(modules.Where(m => m.Inlineable));
+            if (inlineable.Count > 0)
+                notes.Add($"{string.Join(", ", inlineable)} {(inlineable.Count == 1 ? "is a scalar function" : "are scalar functions")} "
+                          + $"SQL Server can inline into the queries that call {(inlineable.Count == 1 ? "it" : "them")} (scalar UDF "
+                          + "inlining, from SQL Server 2019 at compatibility level 150): inlined, a function has no plan, statements "
+                          + "or totals of its own, and its work counts in the statements of those queries.");
+            var tableValued = Named(modules.Where(m => m.Type == "TF"));
+            if (tableValued.Count > 0)
+                notes.Add($"{string.Join(", ", tableValued)} "
+                          + $"{(tableValued.Count == 1 ? "is a multi-statement table-valued function" : "are multi-statement table-valued functions")}, "
+                          + "for which SQL Server keeps no totals of its own (sys.dm_exec_function_stats leaves such functions "
+                          + "out), so module_stats has no row for one; its statements, while their plans are cached, are listed "
+                          + "with their figures.");
+            var native = Named(modules.Where(m => m.NativelyCompiled));
+            if (native.Count > 0)
+                notes.Add($"{string.Join(", ", native)} {(native.Count == 1 ? "is" : "are")} natively compiled: SQL Server counts "
+                          + "such a module's runs in the plan cache only while execution statistics collection is on, which it is not "
+                          + "by default (sys.sp_xtp_control_proc_exec_stats and sys.sp_xtp_control_query_exec_stats turn it on).");
+            // With no statement listed, and none left out by text_pattern, the module's own figures tell whether its plan is
+            // cached at all: SQL Server keeps none for a statement that calls a procedure or only handles variables. Unread,
+            // they leave it unsaid. The modules the notes above explain keep no figures of the kind these notes read.
+            if (matched == 0 && textPattern is null && moduleStats is not null)
             {
                 var cached = moduleStats.Select(s => Convert.ToInt32(s["object_id"], CultureInfo.InvariantCulture)).ToHashSet();
-                var expected = modules.Where(m => !m.Recompiled && m.Type != "IF").ToList();
+                var expected = modules
+                    .Where(m => !m.Recompiled && m.Type is not ("IF" or "TF") && !m.Inlineable && !m.NativelyCompiled)
+                    .ToList();
                 var bare = expected.Where(m => cached.Contains(m.ObjectId)).Select(m => $"{m.Schema}.{m.Name}").ToList();
                 var absent = expected.Where(m => !cached.Contains(m.ObjectId)).Select(m => $"{m.Schema}.{m.Name}").ToList();
                 if (bare.Count > 0)
@@ -397,12 +501,35 @@ public sealed partial class SchemaReader
         result["notes"] = notes;
         if (unavailable.Count > 0)
         {
-            var visibility = Visibility(UnavailableNotes(unavailable, ServerStateSectionNote), unavailable.Any(u => u.Denied));
+            // The server permission was checked before any section was read, so check_permissions cannot help.
+            var visibility = Visibility(UnavailableNotes(unavailable, RefusedSectionNote), permissionsCanHelp: false);
             visibility["unavailable"] = unavailable;
             result["visibility"] = visibility;
         }
 
         return JsonSerializer.Serialize(result);
+    }
+
+    /// <summary>
+    /// The schema-qualified names of modules, by database and object id, read on their own: OBJECT_NAME waits on the lock
+    /// an ALTER holds on a module until its transaction ends, and here that costs the names after
+    /// <see cref="MetadataLockTimeoutMs"/>, not the answer. A module SQL Server hides from the login, or dropped since,
+    /// comes back with a null name.
+    /// </summary>
+    private Dictionary<(int DatabaseId, int ObjectId), string?> ReadObjectNames(
+        SqlConnection conn, IReadOnlyCollection<(int DatabaseId, int ObjectId)> ids)
+    {
+        var rows = string.Join(", ", ids.Select(i => string.Create(CultureInfo.InvariantCulture, $"({i.DatabaseId}, {i.ObjectId})")));
+        using var cmd = CreateDiagnosticCommand(conn, WithLockTimeout($"""
+            SELECT v.database_id, v.object_id,
+                   OBJECT_SCHEMA_NAME(v.object_id, v.database_id), OBJECT_NAME(v.object_id, v.database_id)
+            FROM (VALUES {rows}) v (database_id, object_id);
+            """));
+        var names = new Dictionary<(int DatabaseId, int ObjectId), string?>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            names.TryAdd((reader.GetInt32(0), reader.GetInt32(1)), QualifiedName(reader, 2, 3));
+        return names;
     }
 
     /// <summary>
@@ -439,8 +566,7 @@ public sealed partial class SchemaReader
     /// and sys.dm_exec_function_stats has none even on SQL Server 2025.
     /// </summary>
     private HashSet<string> DmvsWithSpills(SqlConnection conn) =>
-        ReadStrings(conn, DiagnosticMarker + """
-
+        ReadDiagnosticStrings(conn, """
             SELECT OBJECT_NAME(c.object_id)
             FROM sys.all_columns c
             WHERE c.name = 'total_spills'
@@ -449,12 +575,15 @@ public sealed partial class SchemaReader
             """).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// The module's own figures, from the DMV of its kind: a procedure's, a scalar or multi-statement function's, a
-    /// trigger's. An inline function has none, since it is expanded into the queries that call it. A module has a row per
-    /// plan cached for it, as one per set of SET options.
+    /// The module's own figures, from the DMV of its kind: a procedure's, a scalar function's, a trigger's. An inline
+    /// function has none, since it is expanded into the queries that call it, and sys.dm_exec_function_stats leaves out
+    /// multi-statement table-valued functions and the scalar functions SQL Server inlines. A module has a row per plan
+    /// cached for it, as one per set of SET options. The names are those <see cref="ResolveModules"/> read, so that no
+    /// lock on a module's metadata holds the figures up.
     /// </summary>
     private List<Dictionary<string, object?>> ReadModuleStats(SqlConnection conn, List<ModuleRef> modules, HashSet<string> withSpills)
     {
+        var names = modules.ToDictionary(m => m.ObjectId, m => $"{m.Schema}.{m.Name}");
         var branches = new List<string>();
         void Add(string kind, string dmv, string[] types)
         {
@@ -462,7 +591,7 @@ public sealed partial class SchemaReader
             if (ids.Count == 0) return;
             var spills = withSpills.Contains(dmv) ? "m.total_spills" : "CAST(NULL AS bigint)";
             branches.Add($"""
-                SELECT '{kind}', m.object_id, OBJECT_SCHEMA_NAME(m.object_id), OBJECT_NAME(m.object_id),
+                SELECT '{kind}', m.object_id,
                        m.cached_time, DATEDIFF(MINUTE, m.cached_time, GETDATE()), m.last_execution_time, m.execution_count,
                        m.total_elapsed_time, m.max_elapsed_time, m.last_elapsed_time,
                        m.total_worker_time, m.max_worker_time, m.last_worker_time,
@@ -474,44 +603,45 @@ public sealed partial class SchemaReader
                 """);
         }
         Add("procedure", "dm_exec_procedure_stats", ["P"]);
-        Add("function", "dm_exec_function_stats", ["FN", "TF"]);
+        Add("function", "dm_exec_function_stats", ["FN"]);
         Add("trigger", "dm_exec_trigger_stats", ["TR"]);
 
         var stats = new List<Dictionary<string, object?>>();
         if (branches.Count == 0) return stats;
 
-        using var cmd = CreateDiagnosticCommand(conn, string.Join("\nUNION ALL\n", branches) + "\nORDER BY 9 DESC;");
+        using var cmd = CreateDiagnosticCommand(conn, string.Join("\nUNION ALL\n", branches) + "\nORDER BY 7 DESC;");
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
         {
             long Long(int i) => reader.IsDBNull(i) ? 0 : Convert.ToInt64(reader.GetValue(i), CultureInfo.InvariantCulture);
-            var executions = Long(7);
+            var executions = Long(5);
             double? Average(long total, double scale = 1) => executions > 0 ? Math.Round(total * scale / executions, 2) : null;
             const double Ms = 0.001;
+            var objectId = reader.GetInt32(1);
             stats.Add(new Dictionary<string, object?>
             {
                 ["kind"] = reader.GetString(0),
-                ["object"] = QualifiedName(reader, 2, 3),
-                ["object_id"] = reader.GetInt32(1),
-                ["cached_time"] = reader.IsDBNull(4) ? null : reader.GetValue(4),
-                ["plan_age_minutes"] = reader.IsDBNull(5) ? null : reader.GetValue(5),
-                ["last_execution_time"] = reader.IsDBNull(6) ? null : reader.GetValue(6),
+                ["object"] = names.GetValueOrDefault(objectId),
+                ["object_id"] = objectId,
+                ["cached_time"] = reader.IsDBNull(2) ? null : reader.GetValue(2),
+                ["plan_age_minutes"] = reader.IsDBNull(3) ? null : reader.GetValue(3),
+                ["last_execution_time"] = reader.IsDBNull(4) ? null : reader.GetValue(4),
                 ["executions"] = executions,
-                ["total_duration_ms"] = Math.Round(Long(8) * Ms, 2),
-                ["avg_duration_ms"] = Average(Long(8), Ms),
-                ["max_duration_ms"] = Math.Round(Long(9) * Ms, 2),
-                ["last_duration_ms"] = Math.Round(Long(10) * Ms, 2),
-                ["total_cpu_ms"] = Math.Round(Long(11) * Ms, 2),
-                ["avg_cpu_ms"] = Average(Long(11), Ms),
-                ["max_cpu_ms"] = Math.Round(Long(12) * Ms, 2),
-                ["last_cpu_ms"] = Math.Round(Long(13) * Ms, 2),
-                ["total_logical_reads"] = Long(14),
-                ["avg_logical_reads"] = Average(Long(14)),
-                ["max_logical_reads"] = Long(15),
-                ["last_logical_reads"] = Long(16),
-                ["avg_physical_reads"] = Average(Long(17)),
-                ["total_spill_pages"] = reader.IsDBNull(18) ? null : reader.GetInt64(18),
-                ["plan_handle"] = reader.GetString(19)
+                ["total_duration_ms"] = Math.Round(Long(6) * Ms, 2),
+                ["avg_duration_ms"] = Average(Long(6), Ms),
+                ["max_duration_ms"] = Math.Round(Long(7) * Ms, 2),
+                ["last_duration_ms"] = Math.Round(Long(8) * Ms, 2),
+                ["total_cpu_ms"] = Math.Round(Long(9) * Ms, 2),
+                ["avg_cpu_ms"] = Average(Long(9), Ms),
+                ["max_cpu_ms"] = Math.Round(Long(10) * Ms, 2),
+                ["last_cpu_ms"] = Math.Round(Long(11) * Ms, 2),
+                ["total_logical_reads"] = Long(12),
+                ["avg_logical_reads"] = Average(Long(12)),
+                ["max_logical_reads"] = Long(13),
+                ["last_logical_reads"] = Long(14),
+                ["avg_physical_reads"] = Average(Long(15)),
+                ["total_spill_pages"] = reader.IsDBNull(16) ? null : reader.GetInt64(16),
+                ["plan_handle"] = reader.GetString(17)
             });
         }
         return stats;
@@ -560,8 +690,11 @@ public sealed partial class SchemaReader
     }
 
     /// <summary>
-    /// The offsets of one statement in a batch, as the plan cache gives them: bytes of Unicode text from 0, so even,
-    /// with -1 for the end of the batch. 0 and -1 are the whole batch, and every statement of its plan.
+    /// The offsets of one statement in a batch, as the plan cache gives them: bytes of Unicode text from 0, so even.
+    /// 0 and -1 are the whole batch, and every statement of its plan. -1 goes with 0 alone: sys.dm_exec_text_query_plan
+    /// picks a statement by both of its offsets, and sys.dm_exec_query_stats and sys.dm_exec_requests give every
+    /// statement, the last one too, the offset where it ends (measured on SQL Server 2019 and 2025), so a start with
+    /// -1 picks nothing.
     /// </summary>
     internal static void CheckStatementOffsets(int start, int end)
     {
@@ -571,16 +704,28 @@ public sealed partial class SchemaReader
                 "Pass statement_start_offset as find_cached_queries or get_active_requests return it, or leave it out "
                 + "with statement_end_offset for every statement of the plan.",
                 new { statement_start_offset = 0, statement_end_offset = -1 });
+        if (end == -1 && start != 0)
+            throw new ToolInputException(
+                $"'statement_end_offset' is -1 with statement_start_offset {start}: -1 goes only with 0, for every statement "
+                + "of the plan. SQL Server picks one statement by both of its offsets, and gives each, the last one too, the "
+                + "offset where it ends.",
+                "Pass statement_end_offset as find_cached_queries or get_active_requests return it with that "
+                + "statement_start_offset, or leave both out for every statement of the plan.",
+                new { statement_start_offset = 0, statement_end_offset = -1 });
         if (end != -1 && (end <= start || end % 2 != 0))
             throw new ToolInputException(
                 $"'statement_end_offset' is {end}, and a statement ends at an even number of bytes past its start, "
-                + $"{start}, or at -1, the end of the batch.",
+                + $"{start}.",
                 "Pass statement_end_offset as find_cached_queries or get_active_requests return it, or leave it out "
                 + "with statement_start_offset for every statement of the plan.",
                 new { statement_start_offset = 0, statement_end_offset = -1 });
     }
 
-    /// <summary>The summary of a plan in the plan cache: all of it, or the one statement the offsets pick out of it.</summary>
+    /// <summary>
+    /// The summary of a plan in the plan cache: all of it, or the one statement the offsets pick out of it. Reading a
+    /// plan waits on the schema lock an ALTER holds on what the plan names, so it gives up after
+    /// <see cref="MetadataLockTimeoutMs"/> and says so.
+    /// </summary>
     private string GetCachedPlanSummary(byte[] handle, int start, int end, int statement, int maxOperators)
     {
         var whole = start == 0 && end == -1;
@@ -594,7 +739,7 @@ public sealed partial class SchemaReader
         string? planXml = null;
         Dictionary<string, object?> source;
         string? otherDatabase = null;
-        using (var cmd = CreateDiagnosticCommand(conn, $"""
+        using (var cmd = CreateDiagnosticCommand(conn, WithLockTimeout($"""
             SELECT tp.query_plan, DB_NAME(tp.dbid), CAST(CASE WHEN tp.dbid = DB_ID() THEN 1 ELSE 0 END AS bit),
                    m.objectid, OBJECT_SCHEMA_NAME(m.objectid, m.dbid), OBJECT_NAME(m.objectid, m.dbid),
                    cp.objtype, cp.usecounts, qs.creation_time, qs.last_execution_time
@@ -607,7 +752,7 @@ public sealed partial class SchemaReader
                          FROM sys.dm_exec_query_stats q
                          WHERE q.plan_handle = @handle
                            AND (@whole = 1 OR (q.statement_start_offset = @start AND q.statement_end_offset = @end))) qs;
-            """))
+            """)))
         {
             cmd.Parameters.Add(new SqlParameter("@handle", SqlDbType.VarBinary, MaxPlanHandleBytes) { Value = handle });
             cmd.Parameters.Add(new SqlParameter("@start", SqlDbType.Int) { Value = start });
@@ -647,6 +792,16 @@ public sealed partial class SchemaReader
                     "Copy plan_handle as find_cached_queries or get_active_requests return it.",
                     null);
             }
+            catch (SqlException ex) when (ex.Number == LockTimeoutError)
+            {
+                throw new ToolInputException(
+                    $"SQL Server could not read plan_handle {shown} within {MetadataLockTimeoutMs} ms: what the plan belongs to "
+                    + "or names is locked, as by an ALTER left open in a transaction or waiting for its own lock "
+                    + $"(error {LockTimeoutError}): {ex.Message}",
+                    "Nothing in the call is wrong. Call again once the transaction that holds the lock ends; "
+                    + "get_active_requests shows the requests that wait on it and the session that blocks them.",
+                    null);
+            }
         }
 
         if (!found)
@@ -668,8 +823,7 @@ public sealed partial class SchemaReader
                 : new ToolInputException(
                     $"The plan cache holds plan_handle {shown}, but no statement of it starts at offset {start} and ends at {end}.",
                     "Pass statement_start_offset and statement_end_offset exactly as find_cached_queries or get_active_requests "
-                    + "return them with this plan_handle (-1 is the end of the batch), or leave both out for every statement "
-                    + "of the plan.",
+                    + "return them with this plan_handle, or leave both out for every statement of the plan.",
                     null);
 
         var summary = ShowplanSummary.Summarize([planXml], maxOperators, statement);
@@ -683,6 +837,7 @@ public sealed partial class SchemaReader
         var notes = new List<string>();
         if (otherDatabase is not null)
             notes.Add($"This plan was compiled in database {otherDatabase}, not in the one this connection reads.");
+        if (source["object_id"] is not null && source["object"] is null) notes.Add(HiddenModuleNameNote);
         if (StatementIndexNote(summary) is { } index) notes.Add(index);
         if (HasDispatcher(summary)) notes.Add(DispatcherNote);
         if (notes.Count > 0) result["notes"] = notes;

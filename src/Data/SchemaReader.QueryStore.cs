@@ -391,13 +391,30 @@ public sealed partial class SchemaReader
 
     /// <summary>A procedure, function or trigger, with its sys.objects type: P, FN, IF, TF or TR.</summary>
     /// <param name="Recompiled">Created WITH RECOMPILE: compiled at every run, so the plan cache never holds it.</param>
-    private sealed record ModuleRef(int ObjectId, string Type, string Schema, string Name, bool Recompiled);
+    /// <param name="NativelyCompiled">
+    /// Natively compiled: the plan cache counts its runs only while sys.sp_xtp_control_proc_exec_stats has turned
+    /// execution statistics collection on.
+    /// </param>
+    /// <param name="Inlineable">
+    /// A scalar function SQL Server can inline into the queries that call it (from SQL Server 2019): inlined, it has no
+    /// plan or figures of its own.
+    /// </param>
+    private sealed record ModuleRef(
+        int ObjectId, string Type, string Schema, string Name, bool Recompiled, bool NativelyCompiled = false, bool Inlineable = false);
 
     /// <summary>The procedures, functions and triggers called <paramref name="name"/>, with their types.</summary>
-    private List<ModuleRef> ResolveModules(SqlConnection conn, string name, string? schema, bool viewDefinition)
+    /// <param name="majorVersion">
+    /// The server's major version, from which sys.sql_modules tells an inlineable scalar function: its is_inlineable and
+    /// inline_type came with SQL Server 2019. 0 leaves inlining unread.
+    /// </param>
+    private List<ModuleRef> ResolveModules(SqlConnection conn, string name, string? schema, bool viewDefinition, int majorVersion = 0)
     {
-        using var cmd = CreateDiagnosticCommand(conn, """
-            SELECT o.object_id, o.type, s.name, o.name, CAST(ISNULL(m.is_recompiled, 0) AS bit)
+        var inlineable = majorVersion >= 15
+            ? "CAST(CASE WHEN o.type = 'FN' AND m.is_inlineable = 1 AND m.inline_type = 1 THEN 1 ELSE 0 END AS bit)"
+            : "CAST(0 AS bit)";
+        using var cmd = CreateDiagnosticCommand(conn, $"""
+            SELECT o.object_id, o.type, s.name, o.name, CAST(ISNULL(m.is_recompiled, 0) AS bit),
+                   CAST(ISNULL(m.uses_native_compilation, 0) AS bit), {inlineable}
             FROM sys.objects o
             JOIN sys.schemas s ON s.schema_id = o.schema_id
             LEFT JOIN sys.sql_modules m ON m.object_id = o.object_id
@@ -412,7 +429,7 @@ public sealed partial class SchemaReader
         using (var reader = cmd.ExecuteReader())
             while (reader.Read())
                 modules.Add(new ModuleRef(reader.GetInt32(0), reader.GetString(1).Trim(), reader.GetString(2), reader.GetString(3),
-                    reader.GetBoolean(4)));
+                    reader.GetBoolean(4), reader.GetBoolean(5), reader.GetBoolean(6)));
 
         if (modules.Count > 0) return modules;
 
