@@ -373,7 +373,10 @@ public sealed class SqlTools
         "Profiles the columns of one table or view: null ratio, distinct count, minimum, maximum and " +
         "most frequent values. Use it to learn how data is distributed without paging through rows " +
         "with query_table. It reads actual row values and scans the table, so on a large table it can " +
-        "take a while; limit it to the columns you need.")]
+        "take a while; limit it to the columns you need. A column whose values SQL Server cannot compare " +
+        "(xml, json, vector, text, image, spatial) has only its rows and nulls counted, and one it cannot " +
+        "convert to text (rowversion) its distinct values too; the other fields are then null, and the " +
+        "column's 'unavailable' names them and says why.")]
     public string get_data_profile(
         [Description("Name of the database as registered in the configuration.")]
         string database,
