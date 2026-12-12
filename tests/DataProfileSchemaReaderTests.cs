@@ -10,9 +10,10 @@ using Microsoft.Data.SqlClient;
 namespace Elekto.Mcp.Sql.Tests;
 
 /// <summary>
-/// get_data_profile on columns SQL Server cannot count distinct, order or convert to text. One such
-/// column used to fail the profile of the whole table, so each test profiles it next to ordinary ones.
-/// The tables live in a schema of their own, added to the test database.
+/// get_data_profile by column type. SQL Server cannot count distinct, order or convert to text some
+/// types, and one such column used to fail the profile of the whole table, so each is profiled next to
+/// ordinary ones. The others are ordered as their type orders them, not as their text would sort. The
+/// tables live in a schema of their own, added to the test database.
 /// </summary>
 [TestFixture]
 public class DataProfileSchemaReaderTests
@@ -30,6 +31,8 @@ public class DataProfileSchemaReaderTests
         _db = await TestDatabase.CreateAsync();
         Execute("CREATE SCHEMA profiles;");
         Execute("CREATE TYPE profiles.LegacyNote FROM text;");
+        Execute("CREATE TYPE profiles.Moment FROM datetime;");
+        Execute("CREATE TYPE profiles.Flag FROM bit;");
     }
 
     [OneTimeTearDown]
@@ -94,6 +97,57 @@ public class DataProfileSchemaReaderTests
             Assert.That(column.GetProperty("top_values")[0].GetProperty("frequency").GetInt64(), Is.EqualTo(2));
             Assert.That(column.TryGetProperty("unavailable", out _), Is.False);
         });
+    }
+
+    /// <summary>Values whose text sorts in another order than they do, except for bit, which MIN and MAX refuse.</summary>
+    [TestCase("INT", "(9), (10), (100), (-5)", "-5", "100")]
+    [TestCase("DECIMAL(9,2)", "(9.5), (10.25), (-100)", "-100.00", "10.25")]
+    [TestCase("FLOAT", "(9.5), (100), (20)", "9.5", "100")]
+    [TestCase("DATETIME", "('2023-12-01T10:11:12.123'), ('2024-04-01'), ('2025-02-28')",
+        "2023-12-01 10:11:12.123", "2025-02-28 00:00:00.000")]
+    [TestCase("SMALLDATETIME", "('2023-12-01T10:11:00'), ('2024-04-01'), ('2025-02-28')",
+        "2023-12-01 10:11:00.000", "2025-02-28 00:00:00.000")]
+    [TestCase("profiles.Moment", "('2023-12-01T10:11:12.123'), ('2024-04-01'), ('2025-02-28')",
+        "2023-12-01 10:11:12.123", "2025-02-28 00:00:00.000")]
+    [TestCase("DATETIMEOFFSET(0)", "('2025-01-01T01:00:00+05:00'), ('2024-12-31T23:00:00+00:00')",
+        "2025-01-01 01:00:00 +05:00", "2024-12-31 23:00:00 +00:00")]
+    [TestCase("HIERARCHYID", "('/1/'), ('/9/'), ('/10/')", "/1/", "/10/")]
+    [TestCase("SQL_VARIANT", "(CAST(9 AS SQL_VARIANT)), (CAST(10 AS SQL_VARIANT))", "9", "10")]
+    [TestCase("VARBINARY(8)", "(0x414243), (0xFF), (0x09)", "0x09", "0xFF")]
+    [TestCase("BINARY(2)", "(0x4142), (0xFF00)", "0x4142", "0xFF00")]
+    [TestCase("BIT", "(1), (0)", "0", "1")]
+    [TestCase("profiles.Flag", "(1), (0)", "0", "1")]
+    public void GetDataProfile_MinimumAndMaximum_FollowTheOrderOfTheType(
+        string declaration, string values, string minimum, string maximum)
+    {
+        var table = NewTableName();
+        Execute($"CREATE TABLE profiles.[{table}] (Value {declaration} NULL);");
+        Execute($"INSERT INTO profiles.[{table}] VALUES {values}, (NULL);");
+
+        var column = Profile(Reader, table)["Value"];
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(column.GetProperty("min_value").GetString(), Is.EqualTo(minimum));
+            Assert.That(column.GetProperty("max_value").GetString(), Is.EqualTo(maximum));
+            Assert.That(column.TryGetProperty("unavailable", out _), Is.False);
+        });
+    }
+
+    /// <summary>Two values of the same minute read alike without their seconds, and bytes are not text.</summary>
+    [TestCase("DATETIME", "('2025-01-31T10:11:12'), ('2025-01-31T10:11:13')",
+        new[] { "2025-01-31 10:11:12.000", "2025-01-31 10:11:13.000" })]
+    [TestCase("VARBINARY(8)", "(0x414243), (0xFF)", new[] { "0x414243", "0xFF" })]
+    public void GetDataProfile_TopValues_ShowDatesInFullAndBinaryInHexadecimal(
+        string declaration, string values, string[] expected)
+    {
+        var table = NewTableName();
+        Execute($"CREATE TABLE profiles.[{table}] (Value {declaration} NULL);");
+        Execute($"INSERT INTO profiles.[{table}] VALUES {values};");
+
+        var top = Profile(Reader, table)["Value"].GetProperty("top_values");
+
+        Assert.That(top.EnumerateArray().Select(v => v.GetProperty("value").GetString()), Is.EquivalentTo(expected));
     }
 
     /// <summary>
@@ -181,6 +235,9 @@ public class DataProfileSchemaReaderTests
 
         Assert.That(column.GetProperty("distinct_count").GetInt64(), Is.EqualTo(1));
     }
+
+    /// <summary>A table name of the running test's own: its id, whose hyphen the tool would refuse.</summary>
+    private static string NewTableName() => $"T{TestContext.CurrentContext.Test.ID.Replace('-', '_')}";
 
     private static Dictionary<string, JsonElement> ProfileOf(string table, string type, string declaration, string value)
     {

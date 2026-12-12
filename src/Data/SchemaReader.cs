@@ -938,9 +938,12 @@ public sealed partial class SchemaReader
 
         using var conn = OpenConnection();
 
-        var metadata = new List<(string Name, string Type, string Declaration)>();
+        // The type an alias type stands for decides how its values are ordered and shown.
+        var metadata = new List<(string Name, string Type, string BaseType, string Declaration)>();
         using (var cmdColumns = CreateCommand(conn, """
-            SELECT c.name AS column_name, tp.name AS data_type, c.max_length, c.precision, c.scale
+            SELECT c.name AS column_name, tp.name AS data_type, c.max_length, c.precision, c.scale,
+                   CASE WHEN tp.is_user_defined = 1 AND tp.is_assembly_type = 0
+                        THEN TYPE_NAME(tp.system_type_id) ELSE tp.name END AS base_type
             FROM sys.columns c
             JOIN sys.types tp ON tp.user_type_id = c.user_type_id
             WHERE c.object_id = OBJECT_ID(QUOTENAME(@schema) + '.' + QUOTENAME(@table))
@@ -960,6 +963,7 @@ public sealed partial class SchemaReader
                     metadata.Add((
                         name,
                         dataType,
+                        reader.GetString(5),
                         SqlTypeFormatter.Format(dataType, reader.GetInt16(2), reader.GetByte(3), reader.GetByte(4))));
                 }
             }
@@ -967,21 +971,27 @@ public sealed partial class SchemaReader
 
         var profile = new List<Dictionary<string, object?>>();
 
-        foreach (var (columnName, dataType, typeDeclaration) in metadata)
+        foreach (var (columnName, dataType, baseType, typeDeclaration) in metadata)
         {
             var quotedTable = $"{QuoteName(effectiveSchema)}.{QuoteName(table)}";
             var quotedColumn = QuoteName(columnName);
+            var textValue = ProfileText(quotedColumn, baseType);
 
-            var limits = ReadProfileLimits(conn, quotedTable, quotedColumn);
+            var limits = ReadProfileLimits(conn, quotedTable, quotedColumn, textValue);
 
             var distinctExpression = limits.Comparable
                 ? $"COUNT_BIG(DISTINCT {quotedColumn})"
                 : "CAST(NULL AS BIGINT)";
+
+            // The values are ordered as the column's type orders them, and only the result becomes text:
+            // as text, 10 comes before 9, and a datetime sorts by the name of its month. MIN and MAX
+            // refuse bit, the one type that can be compared and not ordered by them.
+            var orderedColumn = baseType == "bit" ? $"CAST({quotedColumn} AS TINYINT)" : quotedColumn;
             var minExpression = limits.HasTextValues
-                ? $"MIN(TRY_CONVERT(NVARCHAR(4000), {quotedColumn}))"
+                ? ProfileText($"MIN({orderedColumn})", baseType)
                 : "CAST(NULL AS NVARCHAR(4000))";
             var maxExpression = limits.HasTextValues
-                ? $"MAX(TRY_CONVERT(NVARCHAR(4000), {quotedColumn}))"
+                ? ProfileText($"MAX({orderedColumn})", baseType)
                 : "CAST(NULL AS NVARCHAR(4000))";
 
             long totalRows;
@@ -1019,7 +1029,7 @@ public sealed partial class SchemaReader
                 topValuesRows = [];
                 using var topCmd = CreateCommand(conn, $"""
                     SELECT TOP ({topValues})
-                        TRY_CONVERT(NVARCHAR(4000), {quotedColumn}) AS value,
+                        {textValue} AS value,
                         COUNT_BIG(1) AS frequency
                     FROM {quotedTable}
                     WHERE {quotedColumn} IS NOT NULL
@@ -1060,6 +1070,18 @@ public sealed partial class SchemaReader
             columns = profile
         });
     }
+
+    /// <summary>
+    /// The SQL that turns a value into the text the profile shows. The default style of CONVERT drops the
+    /// seconds of a datetime, and reads the bytes of a binary value as UTF-16 text; these come in ISO form,
+    /// as the other date types already do, and in hexadecimal.
+    /// </summary>
+    private static string ProfileText(string expression, string baseType) => baseType switch
+    {
+        "datetime" or "smalldatetime" => $"TRY_CONVERT(NVARCHAR(4000), {expression}, 121)",
+        "binary" or "varbinary" => $"TRY_CONVERT(NVARCHAR(4000), {expression}, 1)",
+        _ => $"TRY_CONVERT(NVARCHAR(4000), {expression})"
+    };
 
     /// <summary>
     /// What SQL Server refuses to compute for a column, in its own words; null where it refuses nothing.
@@ -1108,7 +1130,8 @@ public sealed partial class SchemaReader
     /// later version adds. Any other error, such as a refused permission, is left for the profile's own
     /// queries to raise.
     /// </summary>
-    private ProfileLimits ReadProfileLimits(SqlConnection conn, string quotedTable, string quotedColumn)
+    private ProfileLimits ReadProfileLimits(
+        SqlConnection conn, string quotedTable, string quotedColumn, string textValue)
     {
         using var cmd = CreateCommand(conn, """
             SELECT
@@ -1118,7 +1141,7 @@ public sealed partial class SchemaReader
                  WHERE error_number = 529);
             """);
         cmd.Parameters.AddWithValue("@compare", $"SELECT COUNT_BIG(DISTINCT {quotedColumn}) FROM {quotedTable};");
-        cmd.Parameters.AddWithValue("@convert", $"SELECT TRY_CONVERT(NVARCHAR(4000), {quotedColumn}) FROM {quotedTable};");
+        cmd.Parameters.AddWithValue("@convert", $"SELECT {textValue} FROM {quotedTable};");
 
         using var reader = cmd.ExecuteReader();
         reader.Read();
