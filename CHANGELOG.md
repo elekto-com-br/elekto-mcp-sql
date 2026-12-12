@@ -3,6 +3,26 @@
 What changed in each version of Elekto.Mcp.Sql, the newest first. Each section is also the text of
 that version's [GitHub Release](https://github.com/elekto-com-br/elekto-mcp-sql/releases).
 
+## 2.6.2 - 2026-12-12
+
+Fixes to `get_data_profile`; no other tool changes. A single column of a type SQL Server cannot
+compare, such as `xml`, failed the profile of the whole table, and the minimum and maximum of every
+column were found by comparing the values as text, so those of numbers and `datetime` values were
+often wrong. No field is removed or renamed, but `distinct_count` and `top_values` can now be null,
+and some values are written differently, as the table says.
+
+| Change in `get_data_profile` | Why |
+| ---------------------------- | --- |
+| A table with an `xml`, `json`, `vector`, `text`, `ntext`, `image`, `geography` or `geometry` column is profiled. Such a column gets its row and null counts; `distinct_count`, `min_value`, `max_value` and `top_values` are null, and a new object, `unavailable`, names them and gives SQL Server's reason. So does a column under Always Encrypted with randomized encryption | Every column was counted distinct, which SQL Server refuses for these (error 8117), and the call failed for the whole table |
+| A `rowversion` column, or one under Always Encrypted with deterministic encryption, gets its distinct count too, and only `min_value`, `max_value` and `top_values` are null, with the same `unavailable` | SQL Server does not convert these to the text the profile shows (error 529), and the call failed for the whole table |
+| `min_value` and `max_value` follow the order of the column's type | Compared as text, 9, 10 and 100 had 10 as their minimum and 9 as their maximum, and a `datetime` was sorted by the name of its month |
+| `datetime` and `smalldatetime` values come in ISO form, as `2023-12-01 10:11:12.123`, as the other date types already did | They came as `Dec  1 2023 10:11AM`, without the seconds, so two values of the same minute looked alike |
+| `binary` and `varbinary` values come in hexadecimal, as `0x414243` | Their bytes were read as UTF-16 text |
+| A column whose name holds a `]` is profiled | The name was not escaped, and the call failed for the whole table |
+
+Each profiled column costs one more round trip, in which SQL Server compiles these expressions,
+without running them, to say which of them it can compute.
+
 ## 2.6.1 - 2026-12-02
 
 Packaging only: no tool changed. nuget.org renders the images of a package's README only from the
