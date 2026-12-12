@@ -969,12 +969,24 @@ public sealed partial class SchemaReader
 
         foreach (var (columnName, dataType, typeDeclaration) in metadata)
         {
-            var quotedTable = $"[{effectiveSchema}].[{table}]";
-            var quotedColumn = $"[{columnName}]";
+            var quotedTable = $"{QuoteName(effectiveSchema)}.{QuoteName(table)}";
+            var quotedColumn = QuoteName(columnName);
+
+            var limits = ReadProfileLimits(conn, quotedTable, quotedColumn);
+
+            var distinctExpression = limits.Comparable
+                ? $"COUNT_BIG(DISTINCT {quotedColumn})"
+                : "CAST(NULL AS BIGINT)";
+            var minExpression = limits.HasTextValues
+                ? $"MIN(TRY_CONVERT(NVARCHAR(4000), {quotedColumn}))"
+                : "CAST(NULL AS NVARCHAR(4000))";
+            var maxExpression = limits.HasTextValues
+                ? $"MAX(TRY_CONVERT(NVARCHAR(4000), {quotedColumn}))"
+                : "CAST(NULL AS NVARCHAR(4000))";
 
             long totalRows;
             long nullCount;
-            long distinctCount;
+            long? distinctCount;
             string? minValue;
             string? maxValue;
 
@@ -982,9 +994,9 @@ public sealed partial class SchemaReader
                 SELECT
                     COUNT_BIG(1) AS total_rows,
                     SUM(CASE WHEN {quotedColumn} IS NULL THEN 1 ELSE 0 END) AS null_count,
-                    COUNT_BIG(DISTINCT {quotedColumn}) AS distinct_count,
-                    MIN(TRY_CONVERT(NVARCHAR(4000), {quotedColumn})) AS min_value,
-                    MAX(TRY_CONVERT(NVARCHAR(4000), {quotedColumn})) AS max_value
+                    {distinctExpression} AS distinct_count,
+                    {minExpression} AS min_value,
+                    {maxExpression} AS max_value
                 FROM {quotedTable};
                 """))
             using (var statsReader = statsCmd.ExecuteReader())
@@ -994,22 +1006,26 @@ public sealed partial class SchemaReader
 
                 totalRows = statsReader.IsDBNull(0) ? 0L : Convert.ToInt64(statsReader.GetValue(0), CultureInfo.InvariantCulture);
                 nullCount = statsReader.IsDBNull(1) ? 0L : Convert.ToInt64(statsReader.GetValue(1), CultureInfo.InvariantCulture);
-                distinctCount = statsReader.IsDBNull(2) ? 0L : Convert.ToInt64(statsReader.GetValue(2), CultureInfo.InvariantCulture);
+                distinctCount = statsReader.IsDBNull(2) ? null : Convert.ToInt64(statsReader.GetValue(2), CultureInfo.InvariantCulture);
                 minValue = statsReader.IsDBNull(3) ? null : statsReader.GetString(3);
                 maxValue = statsReader.IsDBNull(4) ? null : statsReader.GetString(4);
             }
 
-            var topValuesRows = new List<Dictionary<string, object?>>();
-            using (var topCmd = CreateCommand(conn, $"""
-                SELECT TOP ({topValues})
-                    TRY_CONVERT(NVARCHAR(4000), {quotedColumn}) AS value,
-                    COUNT_BIG(1) AS frequency
-                FROM {quotedTable}
-                WHERE {quotedColumn} IS NOT NULL
-                GROUP BY {quotedColumn}
-                ORDER BY COUNT_BIG(1) DESC;
-                """))
+            // Null, not an empty list, where the values cannot be grouped or shown: an empty list says
+            // that the column holds no value.
+            List<Dictionary<string, object?>>? topValuesRows = null;
+            if (limits.HasTextValues)
             {
+                topValuesRows = [];
+                using var topCmd = CreateCommand(conn, $"""
+                    SELECT TOP ({topValues})
+                        TRY_CONVERT(NVARCHAR(4000), {quotedColumn}) AS value,
+                        COUNT_BIG(1) AS frequency
+                    FROM {quotedTable}
+                    WHERE {quotedColumn} IS NOT NULL
+                    GROUP BY {quotedColumn}
+                    ORDER BY COUNT_BIG(1) DESC;
+                    """);
                 using var topReader = topCmd.ExecuteReader();
                 while (topReader.Read())
                 {
@@ -1021,7 +1037,7 @@ public sealed partial class SchemaReader
                 }
             }
 
-            profile.Add(new Dictionary<string, object?>
+            var columnProfile = new Dictionary<string, object?>
             {
                 ["column_name"] = columnName,
                 ["data_type"] = dataType,
@@ -1033,7 +1049,9 @@ public sealed partial class SchemaReader
                 ["min_value"] = minValue,
                 ["max_value"] = maxValue,
                 ["top_values"] = topValuesRows
-            });
+            };
+            if (limits.Unavailable() is { } unavailable) columnProfile["unavailable"] = unavailable;
+            profile.Add(columnProfile);
         }
 
         return JsonSerializer.Serialize(new
@@ -1041,6 +1059,72 @@ public sealed partial class SchemaReader
             table = new { schema = effectiveSchema, name = table },
             columns = profile
         });
+    }
+
+    /// <summary>
+    /// What SQL Server refuses to compute for a column, in its own words; null where it refuses nothing.
+    /// </summary>
+    /// <param name="CompareError">Why its values cannot be compared, so neither counted distinct nor grouped.</param>
+    /// <param name="ConvertError">Why its values cannot be converted to text, the form the profile shows them in.</param>
+    private sealed record ProfileLimits(string? CompareError, string? ConvertError)
+    {
+        public bool Comparable => CompareError is null;
+
+        /// <summary>
+        /// Whether the profile can show a minimum, a maximum and the most frequent values. A type that
+        /// cannot be compared has none of them, even where its text could be sorted: that order is not the
+        /// type's, and TRY_CONVERT gives NULL, without an error, for an xml, json or spatial value longer
+        /// than 4,000 characters, so the longest values would be left out in silence.
+        /// </summary>
+        public bool HasTextValues => CompareError is null && ConvertError is null;
+
+        /// <summary>The fields left null for this reason and not for lack of values, or null when none is.</summary>
+        public object? Unavailable()
+        {
+            if (CompareError is not null)
+                return new
+                {
+                    fields = new[] { "distinct_count", "min_value", "max_value", "top_values" },
+                    reason = "SQL Server cannot compare the values of this column, so it cannot count them distinct, "
+                             + $"order them or group them. SQL Server's error: {CompareError}"
+                };
+
+            if (ConvertError is not null)
+                return new
+                {
+                    fields = new[] { "min_value", "max_value", "top_values" },
+                    reason = "SQL Server cannot convert the values of this column to text, the form this profile "
+                             + $"shows them in. SQL Server's error: {ConvertError}"
+                };
+
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Asks SQL Server, which compiles the two expressions without running them, whether the column can be
+    /// counted distinct (error 8117 when not) and converted to text (error 529). The answer covers what a
+    /// list of types would miss: an alias type over text, a column under Always Encrypted, a type that a
+    /// later version adds. Any other error, such as a refused permission, is left for the profile's own
+    /// queries to raise.
+    /// </summary>
+    private ProfileLimits ReadProfileLimits(SqlConnection conn, string quotedTable, string quotedColumn)
+    {
+        using var cmd = CreateCommand(conn, """
+            SELECT
+                (SELECT MAX(error_message) FROM sys.dm_exec_describe_first_result_set(@compare, NULL, 0)
+                 WHERE error_number = 8117),
+                (SELECT MAX(error_message) FROM sys.dm_exec_describe_first_result_set(@convert, NULL, 0)
+                 WHERE error_number = 529);
+            """);
+        cmd.Parameters.AddWithValue("@compare", $"SELECT COUNT_BIG(DISTINCT {quotedColumn}) FROM {quotedTable};");
+        cmd.Parameters.AddWithValue("@convert", $"SELECT TRY_CONVERT(NVARCHAR(4000), {quotedColumn}) FROM {quotedTable};");
+
+        using var reader = cmd.ExecuteReader();
+        reader.Read();
+        return new ProfileLimits(
+            reader.IsDBNull(0) ? null : reader.GetString(0),
+            reader.IsDBNull(1) ? null : reader.GetString(1));
     }
 
     private const string HypotheticalIndexesNote =
