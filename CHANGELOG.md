@@ -3,6 +3,30 @@
 What changed in each version of Elekto.Mcp.Sql, the newest first. Each section is also the text of
 that version's [GitHub Release](https://github.com/elekto-com-br/elekto-mcp-sql/releases).
 
+## 2.7.0 - Unreleased
+
+The tools now pass on what the database says about its own objects: the description of a table,
+view, procedure, function or schema, where it has one (the `MS_Description` extended property, which
+SQL Server Management Studio shows as *Description*). Until now only the descriptions of columns came
+back. No tool is added and no field is removed or renamed, but two calls that used to answer now fail;
+see the second table.
+
+| New in the answers | Where |
+| ------------------ | ----- |
+| `table`, with the schema, name and type of what was read, its `description`, whole, or null when there is none, and its other `extended_properties` | `get_table_schema`, before the columns |
+| `description` and `extended_properties` | Each definition of `get_view_definition`, `get_procedure_definition` and `get_function_definition` |
+| `description`, only when there is one, cut at 500 characters with `description_truncated` beside it | `query_table`, in `table`; each row of `list_tables`, `list_views`, `list_procedures`, `list_functions` and `list_schemas` |
+| A `name_pattern` parameter, as `list_tables` has | `list_procedures` and `list_functions` |
+
+| Change in behavior | Why |
+| ------------------ | --- |
+| `get_table_schema` and `get_view_definition`, called without `schema`, refuse a name that exists in more than one, and name the schemas | They merged the columns, keys, constraints and indexes of every table of that name into one that does not exist |
+| `get_table_schema` refuses a table that does not exist, or that the login cannot see, saying which of the two it can be | It answered with empty lists, as though the table had no columns |
+
+Extended properties are text that anyone who can alter an object may have written: an agent should
+read them as documentation, not as instructions. `query_table` makes one more round trip per call, to
+read the description.
+
 ## 2.6.2 - 2026-12-12
 
 Fixes to `get_data_profile`; no other tool changes. A single column of a type SQL Server cannot
