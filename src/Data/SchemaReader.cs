@@ -384,7 +384,7 @@ public sealed partial class SchemaReader
             """;
     }
 
-    public string ListProcedures(string? schema)
+    public string ListProcedures(string? schema, string? namePattern = null)
     {
         using var conn = OpenConnection();
         var probe = ProbeAccess(conn);
@@ -401,13 +401,15 @@ public sealed partial class SchemaReader
             LEFT JOIN sys.sql_modules m ON m.object_id = p.object_id
             {DescriptionJoin(1, "p.object_id")}
             WHERE (@schema IS NULL OR s.name = @schema)
+              AND (@namePattern IS NULL OR p.name LIKE @namePattern)
             ORDER BY s.name, p.name;
             """);
         cmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@namePattern", ToLikePattern(namePattern));
         return JsonSerializer.Serialize(DescribedRows(cmd));
     }
 
-    public string ListFunctions(string? schema)
+    public string ListFunctions(string? schema, string? namePattern = null)
     {
         using var conn = OpenConnection();
         var probe = ProbeAccess(conn);
@@ -430,9 +432,11 @@ public sealed partial class SchemaReader
             {DescriptionJoin(1, "o.object_id")}
             WHERE o.type IN ('FN','IF','TF')
               AND (@schema IS NULL OR s.name = @schema)
+              AND (@namePattern IS NULL OR o.name LIKE @namePattern)
             ORDER BY s.name, o.name;
             """);
         cmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@namePattern", ToLikePattern(namePattern));
         return JsonSerializer.Serialize(DescribedRows(cmd));
     }
 

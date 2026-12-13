@@ -221,7 +221,8 @@ public sealed class SqlTools
         "Lists the user stored procedures the login can see, with line count, join count and number " +
         "of referenced objects as rough complexity metrics and, for a procedure that has one, its " +
         "description (MS_Description, the first 500 characters). Use it to find procedures and pick the " +
-        "complex ones; for one procedure's text use get_procedure_definition. definition_visible is " +
+        "complex ones, narrowing large databases with schema and name_pattern; for one procedure's text " +
+        "use get_procedure_definition. definition_visible is " +
         "false, and the metrics null, for a procedure whose text is hidden from the login; " +
         "referenced_object_count is null when the login cannot read dependencies. SQL Server leaves " +
         "out procedures the login has no permission on without an error: get_database_overview says " +
@@ -230,8 +231,12 @@ public sealed class SqlTools
         [Description("Name of the database as registered in the configuration.")]
         string database,
         [Description("Filter by schema name. Empty means every schema. Example: 'Feeder'")]
-        string schema = "")
-        => ToolResponse.Guard(nameof(list_procedures), () => GetReader(database).ListProcedures(Optional(schema)));
+        string schema = "",
+        [Description("Filter by procedure name. A pattern without % matches anywhere in the name; add % " +
+                     "yourself for a prefix or suffix match. Empty means every procedure.")]
+        string name_pattern = "")
+        => ToolResponse.Guard(nameof(list_procedures),
+            () => GetReader(database).ListProcedures(Optional(schema), Optional(name_pattern)));
 
     [McpServerTool(Title = "Stored procedure definition", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
@@ -254,15 +259,19 @@ public sealed class SqlTools
     [Description(
         "Lists the user-defined functions the login can see (scalar, inline table-valued and " +
         "multi-statement table-valued), with the same complexity metrics, descriptions and visibility " +
-        "flags as list_procedures. Use it to find functions; for one function's text use " +
-        "get_function_definition. SQL Server leaves out functions the login has no permission on " +
+        "flags as list_procedures. Use it to find functions, narrowing large databases with schema and " +
+        "name_pattern; for one function's text use get_function_definition. SQL Server leaves out functions the login has no permission on " +
         "without an error: get_database_overview says whether that happens, check_permissions why.")]
     public string list_functions(
         [Description("Name of the database as registered in the configuration.")]
         string database,
         [Description("Filter by schema name. Empty means every schema. Example: 'Feeder'")]
-        string schema = "")
-        => ToolResponse.Guard(nameof(list_functions), () => GetReader(database).ListFunctions(Optional(schema)));
+        string schema = "",
+        [Description("Filter by function name. A pattern without % matches anywhere in the name; add % " +
+                     "yourself for a prefix or suffix match. Empty means every function.")]
+        string name_pattern = "")
+        => ToolResponse.Guard(nameof(list_functions),
+            () => GetReader(database).ListFunctions(Optional(schema), Optional(name_pattern)));
 
     [McpServerTool(Title = "User function definition", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
