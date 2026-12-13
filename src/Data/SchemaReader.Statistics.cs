@@ -247,24 +247,7 @@ public sealed partial class SchemaReader
     /// </remarks>
     private TableRef ResolveTableOrView(SqlConnection conn, string table, string? schema)
     {
-        var matches = new List<TableRef>();
-        using (var cmd = CreateCommand(conn, """
-            SELECT o.object_id, s.name, o.name, CASE o.type WHEN 'U' THEN 'table' ELSE 'view' END
-            FROM sys.objects o
-            JOIN sys.schemas s ON s.schema_id = o.schema_id
-            WHERE o.name = @table
-              AND (@schema IS NULL OR s.name = @schema)
-              AND o.type IN ('U', 'V')
-            ORDER BY s.name;
-            """))
-        {
-            cmd.Parameters.AddWithValue("@table", table);
-            cmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-                matches.Add(new TableRef(reader.GetInt32(0), reader.GetString(1), reader.GetString(2), reader.GetString(3)));
-        }
-
+        var matches = FindTablesAndViews(conn, table, schema);
         if (matches.Count == 1) return matches[0];
 
         if (matches.Count > 1)
@@ -277,6 +260,14 @@ public sealed partial class SchemaReader
                 null);
 
         var where = schema is null ? "" : $" in schema '{schema}'";
+        var elsewhere = schema is null ? [] : FindTablesAndViews(conn, table, schema: null);
+        if (elsewhere.Count > 0)
+            throw new ToolInputException(
+                $"No table or view named '{table}'{where} is visible to this login, but the name exists in "
+                + $"{string.Join(", ", elsewhere.Select(m => $"{m.Schema} ({m.Kind})"))}.",
+                "Repeat the call with the schema that holds it.",
+                new { table, schema = elsewhere[0].Schema });
+
         var probe = ProbeAccess(conn);
         throw new ToolInputException(
             $"No table or view named '{table}'{where} is visible to this login.",
@@ -290,6 +281,28 @@ public sealed partial class SchemaReader
                     : "Either it does not exist, or the login holds no permission on it and SQL Server hides it "
                       + "without an error. list_tables lists what the login can see; " + CheckPermissionsHint,
             null);
+    }
+
+    /// <summary>The tables and views of that name the login can see, in one schema or, with none given, in all.</summary>
+    private List<TableRef> FindTablesAndViews(SqlConnection conn, string table, string? schema)
+    {
+        using var cmd = CreateCommand(conn, """
+            SELECT o.object_id, s.name, o.name, CASE o.type WHEN 'U' THEN 'table' ELSE 'view' END
+            FROM sys.objects o
+            JOIN sys.schemas s ON s.schema_id = o.schema_id
+            WHERE o.name = @table
+              AND (@schema IS NULL OR s.name = @schema)
+              AND o.type IN ('U', 'V')
+            ORDER BY s.name;
+            """);
+        cmd.Parameters.AddWithValue("@table", table);
+        cmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
+
+        var matches = new List<TableRef>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            matches.Add(new TableRef(reader.GetInt32(0), reader.GetString(1), reader.GetString(2), reader.GetString(3)));
+        return matches;
     }
 
     /// <summary>The schemas of SQL Server's own views, which sys.objects leaves out.</summary>

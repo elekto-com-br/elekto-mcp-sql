@@ -184,6 +184,19 @@ public class ObjectDescriptionSchemaReaderTests
     }
 
     [Test]
+    public void GetTableSchema_TableOfAnotherSchema_SaysWhichOne()
+    {
+        var ex = Assert.Throws<ToolInputException>(() => Reader.GetTableSchema("Stock", "dbo"))!;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(ex.Message, Does.Contain("in schema 'dbo'").And.Contain("north (table), south (view)"));
+            Assert.That(ex.Hint, Does.Not.Contain("does not exist"));
+            Assert.That(Serialized(ex.Example), Is.EqualTo("""{"table":"Stock","schema":"north"}"""));
+        });
+    }
+
+    [Test]
     public void GetTableSchema_TableTheLoginCannotSee_IsNotSaidToBeMissing()
     {
         var narrow = _db.ReaderAs(TestDatabase.NarrowLogin);

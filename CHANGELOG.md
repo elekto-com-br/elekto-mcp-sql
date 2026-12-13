@@ -21,7 +21,7 @@ see the second table.
 | Change in behavior | Why |
 | ------------------ | --- |
 | `get_table_schema` and `get_view_definition`, called without `schema`, refuse a name that exists in more than one, and name the schemas | They merged the columns, keys, constraints and indexes of every table of that name into one that does not exist |
-| `get_table_schema` refuses a table that does not exist, or that the login cannot see, saying which of the two it can be | It answered with empty lists, as though the table had no columns |
+| `get_table_schema` refuses a table that does not exist, or that the login cannot see, saying which of the two it can be, or which other schema holds the name | It answered with empty lists, as though the table had no columns |
 
 Extended properties are text that anyone who can alter an object may have written: an agent should
 read them as documentation, not as instructions. `query_table` makes one more round trip per call, to
