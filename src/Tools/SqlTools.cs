@@ -154,7 +154,8 @@ public sealed class SqlTools
         string database,
         [Description("Table name, bare, with no schema prefix. Example: 'GenericSecurity'")]
         string table,
-        [Description("Table schema. Empty searches every schema. Example: 'Feeder'")]
+        [Description("Table schema. Empty searches every schema; when several hold the name, the call is " +
+                     "refused and the error names them. Example: 'Feeder'")]
         string schema = "")
         => ToolResponse.Guard(nameof(get_table_schema),
             () => GetReader(database).GetTableSchema(table, Optional(schema)));
@@ -206,7 +207,8 @@ public sealed class SqlTools
         string database,
         [Description("View name, bare, with no schema prefix.")]
         string view,
-        [Description("View schema. Empty searches every schema. Example: 'Feeder'")]
+        [Description("View schema. Empty searches every schema; when several hold the name, the call is " +
+                     "refused and the error names them. Example: 'Feeder'")]
         string schema = "")
         => ToolResponse.Guard(nameof(get_view_definition),
             () => GetReader(database).GetViewDefinition(view, Optional(schema)));
@@ -237,7 +239,8 @@ public sealed class SqlTools
         string database,
         [Description("Stored procedure name, bare, with no schema prefix.")]
         string procedure,
-        [Description("Procedure schema. Empty searches every schema. Example: 'Feeder'")]
+        [Description("Procedure schema. Empty searches every schema and returns each procedure of that name, with " +
+                     "its schema. Example: 'Feeder'")]
         string schema = "")
         => ToolResponse.Guard(nameof(get_procedure_definition),
             () => GetReader(database).GetProcedureDefinition(procedure, Optional(schema)));
@@ -266,7 +269,8 @@ public sealed class SqlTools
         string database,
         [Description("Function name, bare, with no schema prefix.")]
         string function,
-        [Description("Function schema. Empty searches every schema. Example: 'Feeder'")]
+        [Description("Function schema. Empty searches every schema and returns each function of that name, with " +
+                     "its schema. Example: 'Feeder'")]
         string schema = "")
         => ToolResponse.Guard(nameof(get_function_definition),
             () => GetReader(database).GetFunctionDefinition(function, Optional(schema)));
