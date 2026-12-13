@@ -3,7 +3,7 @@
 What changed in each version of Elekto.Mcp.Sql, the newest first. Each section is also the text of
 that version's [GitHub Release](https://github.com/elekto-com-br/elekto-mcp-sql/releases).
 
-## 2.7.0 - Unreleased
+## 2.7.0 - 2026-12-13
 
 The tools now pass on what the database says about its own objects: the description of a table,
 view, procedure, function or schema, where it has one (the `MS_Description` extended property, which
