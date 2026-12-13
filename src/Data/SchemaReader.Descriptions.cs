@@ -15,6 +15,12 @@ public sealed partial class SchemaReader
     /// </summary>
     private const string DescriptionProperty = "MS_Description";
 
+    /// <summary>
+    /// The most characters of a description that a listing or query_table returns: enough for a paragraph, and a
+    /// limit on what a listing of hundreds of objects can cost. get_table_schema and the definitions return it whole.
+    /// </summary>
+    private const int ListedDescriptionLength = 500;
+
     /// <param name="Text">The description as written, or null when there is none or it is blank.</param>
     /// <param name="OtherProperties">The object's other extended properties, without Management Studio's own.</param>
     private sealed record ObjectDescription(string? Text, Dictionary<string, object?> OtherProperties);
@@ -64,5 +70,89 @@ public sealed partial class SchemaReader
         }
 
         return new ObjectDescription(text, others);
+    }
+
+    /// <summary>
+    /// The join that gives a listing its <c>ep.value AS description</c>, which must be its last column:
+    /// <see cref="DescribedRows"/> takes it from there.
+    /// </summary>
+    /// <param name="securableClass">1 for an object, 3 for a schema.</param>
+    /// <param name="idColumn">The column of the listing with its object_id, or its schema_id.</param>
+    private static string DescriptionJoin(int securableClass, string idColumn) => $"""
+        LEFT JOIN sys.extended_properties ep
+               ON ep.class = {securableClass} AND ep.major_id = {idColumn} AND ep.minor_id = 0
+              AND ep.name = N'{DescriptionProperty}'
+        """;
+
+    /// <summary>
+    /// The rows of a listing, each with its description only when there is one, so that a database that describes
+    /// nothing costs no more to list than before.
+    /// </summary>
+    private static List<Dictionary<string, object?>> DescribedRows(SqlCommand cmd)
+    {
+        var rows = QueryToRows(cmd);
+        foreach (var row in rows)
+        {
+            row.Remove("description", out var value);
+            AddDescription(row, value);
+        }
+
+        return rows;
+    }
+
+    /// <summary>
+    /// Adds <c>description</c>, cut at <see cref="ListedDescriptionLength"/> with <c>description_truncated</c> beside
+    /// it, when <paramref name="value"/> is text and not blank.
+    /// </summary>
+    private static void AddDescription(Dictionary<string, object?> target, object? value)
+    {
+        if (value is not string text || string.IsNullOrWhiteSpace(text)) return;
+
+        if (text.Length <= ListedDescriptionLength)
+        {
+            target["description"] = text;
+            return;
+        }
+
+        // Never between the two halves of a surrogate pair, which would leave half a character.
+        var length = char.IsHighSurrogate(text[ListedDescriptionLength - 1]) ? ListedDescriptionLength - 1 : ListedDescriptionLength;
+        target["description"] = text[..length];
+        target["description_truncated"] = true;
+    }
+
+    /// <summary>
+    /// Adds to query_table's answer the description of the table it read, when it has one. It is what a caller who
+    /// goes straight to the data would otherwise miss.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// OBJECT_ID resolves the same text the query had in its FROM, so with no schema given it finds the object the
+    /// query read, in the login's default schema. It is null for a table whose metadata is denied to a login that can
+    /// still SELECT from it: such a table comes back with no description.
+    /// </para>
+    /// <para>
+    /// The rows are already here, and a description is not worth losing them for, so whatever stops it from being read
+    /// is reported in its place. The lock timeout is for a change to the table that begins between the two reads: one
+    /// already open, even of a description alone, holds the table's own lock, and the query before this one waits for it.
+    /// </para>
+    /// </remarks>
+    private void DescribeQueriedTable(SqlConnection conn, string quotedTable, Dictionary<string, object?> table)
+    {
+        try
+        {
+            using var cmd = CreateCommand(conn, WithLockTimeout($"""
+                SELECT ep.value
+                FROM sys.extended_properties ep
+                WHERE ep.class = 1 AND ep.major_id = OBJECT_ID(@table) AND ep.minor_id = 0
+                  AND ep.name = N'{DescriptionProperty}';
+                """));
+            cmd.Parameters.AddWithValue("@table", quotedTable);
+            AddDescription(table, cmd.ExecuteScalar());
+        }
+        catch (SqlException ex)
+        {
+            table["description_unavailable"] =
+                $"The description, if there is one, could not be read (error {ex.Number}): {ex.Message}";
+        }
     }
 }

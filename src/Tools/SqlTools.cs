@@ -114,8 +114,8 @@ public sealed class SqlTools
 
     [McpServerTool(Title = "List schemas", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
-        "Lists the user schemas of a database with their owners, leaving out system schemas. Use it " +
-        "to learn the names the 'schema' filter of the other tools accepts; for object counts and " +
+        "Lists the user schemas of a database with their owners, leaving out system schemas; a schema " +
+        "with a description (MS_Description) carries it. Use it to learn the names the 'schema' filter of the other tools accepts; for object counts and " +
         "sizes per schema use get_schema_summary instead.")]
     public string list_schemas(
         [Description("Name of the database as registered in the configuration.")] string database)
@@ -123,8 +123,9 @@ public sealed class SqlTools
 
     [McpServerTool(Title = "List tables", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
-        "Lists user tables with schema, approximate row count, data and index size in MB, and " +
-        "creation and modification dates. Use it to find tables by name or schema and to spot the " +
+        "Lists user tables with schema, approximate row count, data and index size in MB, creation and " +
+        "modification dates and, for a table that has one, its description (MS_Description, the first 500 " +
+        "characters; get_table_schema returns it whole). Use it to find tables by name or schema and to spot the " +
         "large ones; to find tables by a column they hold use find_columns, and for one table's " +
         "columns and keys use get_table_schema. Narrow large databases with schema and name_pattern.")]
     public string list_tables(
@@ -183,7 +184,8 @@ public sealed class SqlTools
 
     [McpServerTool(Title = "List views", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
-        "Lists user views with their schema. Use it to find views by name or schema; for a view's " +
+        "Lists user views with their schema and, for a view that has one, its description (MS_Description, " +
+        "the first 500 characters; get_view_definition returns it whole). Use it to find views by name or schema; for a view's " +
         "columns and SQL text use get_view_definition, and for tables use list_tables. Narrow large " +
         "databases with schema and name_pattern.")]
     public string list_views(
@@ -217,7 +219,8 @@ public sealed class SqlTools
     [McpServerTool(Title = "List stored procedures", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
         "Lists the user stored procedures the login can see, with line count, join count and number " +
-        "of referenced objects as rough complexity metrics. Use it to find procedures and pick the " +
+        "of referenced objects as rough complexity metrics and, for a procedure that has one, its " +
+        "description (MS_Description, the first 500 characters). Use it to find procedures and pick the " +
         "complex ones; for one procedure's text use get_procedure_definition. definition_visible is " +
         "false, and the metrics null, for a procedure whose text is hidden from the login; " +
         "referenced_object_count is null when the login cannot read dependencies. SQL Server leaves " +
@@ -250,8 +253,8 @@ public sealed class SqlTools
     [McpServerTool(Title = "List user functions", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
         "Lists the user-defined functions the login can see (scalar, inline table-valued and " +
-        "multi-statement table-valued), with the same complexity metrics and visibility flags as " +
-        "list_procedures. Use it to find functions; for one function's text use " +
+        "multi-statement table-valued), with the same complexity metrics, descriptions and visibility " +
+        "flags as list_procedures. Use it to find functions; for one function's text use " +
         "get_function_definition. SQL Server leaves out functions the login has no permission on " +
         "without an error: get_database_overview says whether that happens, check_permissions why.")]
     public string list_functions(
@@ -283,8 +286,9 @@ public sealed class SqlTools
         "Runs a SELECT on one table or view, with optional column list, filter, ordering, grouping, " +
         "aggregates (COUNT, SUM, AVG, MIN, MAX), pagination and random sampling, and returns the rows " +
         "in an object with row_count and a measured 'truncated' flag, so a short result is never " +
-        "mistaken for a complete one. Rows are capped by the database's max_query_rows. Call " +
-        "get_table_schema first for exact column names; for null ratios, distinct counts and frequent " +
+        "mistaken for a complete one. Rows are capped by the database's max_query_rows. When the table has " +
+        "a description (MS_Description), 'table' carries it, cut at 500 characters: read it before the rows, " +
+        "as it may say what they are not. Call get_table_schema first for exact column names; for null ratios, distinct counts and frequent " +
         "values use get_data_profile instead of paging through rows. Reads actual data; never runs " +
         "INSERT, UPDATE, DELETE or procedures.")]
     public string query_table(

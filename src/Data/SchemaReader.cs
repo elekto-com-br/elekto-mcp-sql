@@ -208,20 +208,22 @@ public sealed partial class SchemaReader
     public string ListSchemas()
     {
         using var conn = OpenConnection();
-        using var cmd = CreateCommand(conn, """
+        using var cmd = CreateCommand(conn, $"""
             SELECT s.name AS schema_name,
-                   p.name AS owner
+                   p.name AS owner,
+                   ep.value AS description
             FROM sys.schemas s
             -- LEFT, because a login without VIEW DEFINITION may not see the owner, and the schema
             -- must not disappear with it.
             LEFT JOIN sys.database_principals p ON s.principal_id = p.principal_id
+            {DescriptionJoin(3, "s.schema_id")}
             WHERE s.name NOT IN ('sys','guest','INFORMATION_SCHEMA',
                                  'db_owner','db_accessadmin','db_securityadmin',
                                  'db_ddladmin','db_backupoperator','db_datareader',
                                  'db_datawriter','db_denydatareader','db_denydatawriter')
             ORDER BY s.name;
             """);
-        return QueryToJson(cmd);
+        return JsonSerializer.Serialize(DescribedRows(cmd));
     }
 
     /// <summary>
@@ -319,36 +321,40 @@ public sealed partial class SchemaReader
                 t.create_date,
                 t.modify_date,
                 CAST(COALESCE(pg.data_pages, 0) * 8.0 / 1024 AS DECIMAL(18,2)) AS data_mb,
-                CAST(COALESCE(pg.index_pages, 0) * 8.0 / 1024 AS DECIMAL(18,2)) AS index_mb
+                CAST(COALESCE(pg.index_pages, 0) * 8.0 / 1024 AS DECIMAL(18,2)) AS index_mb,
+                ep.value AS description
             FROM sys.tables t
             JOIN sys.schemas s ON t.schema_id = s.schema_id
             {TableRowsAndPages}
+            {DescriptionJoin(1, "t.object_id")}
             WHERE (@schema IS NULL OR s.name = @schema)
               AND (@namePattern IS NULL OR t.name LIKE @namePattern)
             ORDER BY s.name, t.name;
             """);
         cmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@namePattern", ToLikePattern(namePattern));
-        return QueryToJson(cmd);
+        return JsonSerializer.Serialize(DescribedRows(cmd));
     }
 
     public string ListViews(string? schema, string? namePattern = null)
     {
         using var conn = OpenConnection();
-        using var cmd = CreateCommand(conn, """
+        using var cmd = CreateCommand(conn, $"""
             SELECT s.name AS schema_name,
                    v.name AS view_name,
                    v.is_replicated,
-                   v.with_check_option
+                   v.with_check_option,
+                   ep.value AS description
             FROM sys.views v
             JOIN sys.schemas s ON v.schema_id = s.schema_id
+            {DescriptionJoin(1, "v.object_id")}
             WHERE (@schema IS NULL OR s.name = @schema)
               AND (@namePattern IS NULL OR v.name LIKE @namePattern)
             ORDER BY s.name, v.name;
             """);
         cmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@namePattern", ToLikePattern(namePattern));
-        return QueryToJson(cmd);
+        return JsonSerializer.Serialize(DescribedRows(cmd));
     }
 
     /// <summary>
@@ -388,15 +394,17 @@ public sealed partial class SchemaReader
                 p.name AS procedure_name,
                 p.create_date,
                 p.modify_date,
-                {ModuleMetricsSql("p", probe.ReadSqlDependencies)}
+                {ModuleMetricsSql("p", probe.ReadSqlDependencies)},
+                ep.value AS description
             FROM sys.procedures p
             JOIN sys.schemas s ON p.schema_id = s.schema_id
             LEFT JOIN sys.sql_modules m ON m.object_id = p.object_id
+            {DescriptionJoin(1, "p.object_id")}
             WHERE (@schema IS NULL OR s.name = @schema)
             ORDER BY s.name, p.name;
             """);
         cmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
-        return QueryToJson(cmd);
+        return JsonSerializer.Serialize(DescribedRows(cmd));
     }
 
     public string ListFunctions(string? schema)
@@ -414,16 +422,18 @@ public sealed partial class SchemaReader
                 END AS function_type,
                 o.create_date,
                 o.modify_date,
-                {ModuleMetricsSql("o", probe.ReadSqlDependencies)}
+                {ModuleMetricsSql("o", probe.ReadSqlDependencies)},
+                ep.value AS description
             FROM sys.objects o
             JOIN sys.schemas s ON o.schema_id = s.schema_id
             LEFT JOIN sys.sql_modules m ON m.object_id = o.object_id
+            {DescriptionJoin(1, "o.object_id")}
             WHERE o.type IN ('FN','IF','TF')
               AND (@schema IS NULL OR s.name = @schema)
             ORDER BY s.name, o.name;
             """);
         cmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
-        return QueryToJson(cmd);
+        return JsonSerializer.Serialize(DescribedRows(cmd));
     }
 
     #endregion
@@ -1598,6 +1608,7 @@ public sealed partial class SchemaReader
         using var conn = OpenConnection();
 
         List<Dictionary<string, object?>> rows;
+        var queried = new Dictionary<string, object?> { ["schema"] = effectiveSchema ?? "dbo", ["name"] = table };
         try
         {
             RefuseNamesReadAsRefusedFunctions(conn, ("where", whereNames), ("order_by", orderByNames));
@@ -1622,9 +1633,11 @@ public sealed partial class SchemaReader
         var truncated = rows.Count > top;
         if (truncated) rows.RemoveRange(top, rows.Count - top);
 
+        DescribeQueriedTable(conn, quotedTable, queried);
+
         var envelope = new Dictionary<string, object?>
         {
-            ["table"] = new { schema = effectiveSchema ?? "dbo", name = table },
+            ["table"] = queried,
             ["row_count"] = rows.Count,
             // Whether rows were left behind. Without this a caller cannot tell a table of 2 rows
             // from the first 2 rows of a table of five million, and will state the first with

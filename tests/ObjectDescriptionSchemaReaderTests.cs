@@ -21,6 +21,9 @@ public class ObjectDescriptionSchemaReaderTests
     private const string PriceDescription =
         "Catálogo diário de produtos.\r\nNão é fonte de preço: ListPrice é o da véspera.";
 
+    /// <summary>A character that takes two chars, its halves on either side of the 500 a listing keeps.</summary>
+    private static readonly string RateDescription = new string('r', 499) + "\U0001F4C8 and more";
+
     /// <summary>7,500 bytes, the most an extended property holds, and past the 4,000 characters nvarchar(n) stops at.</summary>
     private static readonly string LongDescription = new string('d', 7_499) + "!";
 
@@ -67,6 +70,15 @@ public class ObjectDescriptionSchemaReaderTests
         Execute(conn, "CREATE TABLE north.Blank (BlankId INT NOT NULL);");
         Execute(conn, "CREATE TABLE north.Numbered (NumberedId INT NOT NULL);");
 
+        // One name in dbo and in north, described in north alone.
+        Execute(conn, "CREATE TABLE dbo.Rate (RateId INT NOT NULL);");
+        Execute(conn, "CREATE TABLE north.Rate (RateId INT NOT NULL);");
+        Execute(conn, "INSERT INTO north.Rate (RateId) VALUES (1);");
+        Execute(conn, $"ALTER USER [{TestDatabase.ViewerLogin}] WITH DEFAULT_SCHEMA = north;");
+        Execute(conn, $"DENY SELECT ON sys.extended_properties TO [{TestDatabase.InsertLogin}];");
+        Describe(conn, "MS_Description", RateDescription, "north", "TABLE", "Rate");
+        Describe(conn, "MS_Description", "What the northern branch sells", "north");
+
         Describe(conn, "MS_Description", PriceDescription, "north", "TABLE", "Price");
         Describe(conn, "MS_Description", "A code of the catalogue", "north", "TABLE", "Price", "ProductCode");
         Describe(conn, "AGENTS.md", "Read the last row up to the date.", "north", "TABLE", "Price");
@@ -100,14 +112,15 @@ public class ObjectDescriptionSchemaReaderTests
         cmd.ExecuteNonQuery();
     }
 
-    /// <summary>Adds an extended property to an object of a schema, or to a column of it.</summary>
+    /// <summary>Adds an extended property to a schema, to an object of it, or to a column of that object.</summary>
     private static void Describe(
-        SqlConnection conn, string name, object value, string schema, string type, string objectName, string? column = null)
+        SqlConnection conn, string name, object value, string schema, string? type = null, string? objectName = null,
+        string? column = null)
     {
         using var cmd = conn.CreateCommand();
         cmd.CommandText = $"""
-            EXEC sp_addextendedproperty @name = @name, @value = @value,
-                @level0type = 'SCHEMA', @level0name = '{schema}', @level1type = '{type}', @level1name = '{objectName}'
+            EXEC sp_addextendedproperty @name = @name, @value = @value, @level0type = 'SCHEMA', @level0name = '{schema}'
+                {(type is null ? "" : $", @level1type = '{type}', @level1name = '{objectName}'")}
                 {(column is null ? "" : $", @level2type = 'COLUMN', @level2name = '{column}'")};
             """;
         cmd.Parameters.AddWithValue("@name", name);
@@ -362,6 +375,141 @@ public class ObjectDescriptionSchemaReaderTests
             var view = Parse(reader.GetViewDefinition("Current_Price", "north")).GetProperty("definition")[0];
             Assert.That(view.GetProperty("definition_visible").GetBoolean(), Is.False);
             Assert.That(view.GetProperty("description").GetString(), Is.EqualTo("The prices in force"));
+        });
+    }
+
+    #endregion
+
+    #region Listings
+
+    private static JsonElement Row(string listing, string property, string name) =>
+        Parse(listing).EnumerateArray().Single(r => r.GetProperty(property).GetString() == name);
+
+    private static bool HasField(JsonElement row, string property) => row.TryGetProperty(property, out _);
+
+    [Test]
+    public void Listings_CarryTheDescriptionOfWhatHasOne()
+    {
+        var described = new[]
+        {
+            (Row(Reader.ListTables("north"), "table_name", "Price"), PriceDescription),
+            (Row(Reader.ListViews("north"), "view_name", "Current_Price"), "The prices in force"),
+            (Row(Reader.ListProcedures("north"), "procedure_name", "Reprice"), "Recomputes every price"),
+            (Row(Reader.ListFunctions("north"), "function_name", "Discount"), "The discount for a rate"),
+            (Row(Reader.ListSchemas(), "schema_name", "north"), "What the northern branch sells")
+        };
+
+        Assert.Multiple(() =>
+        {
+            foreach (var (row, description) in described)
+            {
+                Assert.That(row.GetProperty("description").GetString(), Is.EqualTo(description));
+                Assert.That(HasField(row, "description_truncated"), Is.False);
+            }
+        });
+    }
+
+    [Test]
+    public void Listings_LeaveTheFieldOut_WhereThereIsNoDescription()
+    {
+        var undescribed = new[]
+        {
+            Row(Reader.ListTables("south"), "table_name", "Price"),
+            Row(Reader.ListTables("north"), "table_name", "Blank"),
+            Row(Reader.ListTables("north"), "table_name", "Numbered"),
+            Row(Reader.ListViews("south"), "view_name", "Current_Price"),
+            Row(Reader.ListProcedures("south"), "procedure_name", "Reprice"),
+            Row(Reader.ListFunctions("dbo"), "function_name", "fn_DiasParaVencimento"),
+            Row(Reader.ListSchemas(), "schema_name", "south")
+        };
+
+        Assert.That(undescribed.Select(r => HasField(r, "description")), Is.All.False);
+    }
+
+    [Test]
+    public void ListTables_LongDescription_IsCutAndSaysSo()
+    {
+        var row = Row(Reader.ListTables("north"), "table_name", "Wordy");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(row.GetProperty("description").GetString(), Is.EqualTo(LongDescription[..500]));
+            Assert.That(row.GetProperty("description_truncated").GetBoolean(), Is.True);
+        });
+    }
+
+    [Test]
+    public void ListTables_CutNeverSplitsACharacter()
+    {
+        var row = Row(Reader.ListTables("north"), "table_name", "Rate");
+
+        Assert.That(row.GetProperty("description").GetString(), Is.EqualTo(new string('r', 499)));
+    }
+
+    #endregion
+
+    #region query_table
+
+    private static JsonElement Query(SchemaReader reader, string table, string? schema) =>
+        Parse(reader.QueryTable(table, schema, columns: null, where: null, orderBy: null, top: 10, skip: 0, maxRows: 100));
+
+    [Test]
+    public void QueryTable_DescribedTable_CarriesTheDescription()
+    {
+        var table = Query(Reader, "Price", "north").GetProperty("table");
+
+        Assert.That(table.GetProperty("description").GetString(), Is.EqualTo(PriceDescription));
+    }
+
+    [TestCase("Price", "south")]
+    [TestCase("Blank", "north")]
+    [TestCase("objects", "sys")]
+    public void QueryTable_WithoutADescription_AnswersAsItAlwaysDid(string name, string schema)
+    {
+        var table = Query(Reader, name, schema).GetProperty("table");
+
+        Assert.That(table.EnumerateObject().Select(p => p.Name), Is.EqualTo(new[] { "schema", "name" }));
+    }
+
+    [Test]
+    public void QueryTable_LongDescription_IsCutAndSaysSo()
+    {
+        var table = Query(Reader, "Wordy", "north").GetProperty("table");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(table.GetProperty("description").GetString(), Has.Length.EqualTo(500));
+            Assert.That(table.GetProperty("description_truncated").GetBoolean(), Is.True);
+        });
+    }
+
+    [Test]
+    public void QueryTable_NoSchemaGiven_DescribesTheTableItRead()
+    {
+        // dbo.Rate is empty and has no description; north.Rate, the viewer's default schema, has a row and one.
+        var asOwner = Query(Reader, "Rate", schema: null);
+        var asViewer = Query(_db.ReaderAs(TestDatabase.ViewerLogin), "Rate", schema: null);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(asOwner.GetProperty("row_count").GetInt32(), Is.Zero);
+            Assert.That(HasField(asOwner.GetProperty("table"), "description"), Is.False);
+            Assert.That(asViewer.GetProperty("row_count").GetInt32(), Is.EqualTo(1));
+            Assert.That(HasField(asViewer.GetProperty("table"), "description"), Is.True);
+        });
+    }
+
+    [Test]
+    public void QueryTable_DescriptionThatCannotBeRead_DoesNotCostTheRows()
+    {
+        var inserter = _db.ReaderAs(TestDatabase.InsertLogin);
+        var result = Query(inserter, "Rate", "north");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.GetProperty("row_count").GetInt32(), Is.EqualTo(1));
+            Assert.That(HasField(result.GetProperty("table"), "description"), Is.False);
+            Assert.That(result.GetProperty("table").GetProperty("description_unavailable").GetString(), Does.Contain("error 229"));
         });
     }
 
