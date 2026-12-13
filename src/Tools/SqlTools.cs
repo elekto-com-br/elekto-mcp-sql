@@ -141,12 +141,13 @@ public sealed class SqlTools
 
     [McpServerTool(Title = "Table structure", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
-        "Returns the full structure of one table or view: columns with an unambiguous " +
-        "type_declaration (such as 'nvarchar(250)'), max_length_chars, every extended property, " +
-        "computed-column definitions and whether they are persisted; plus primary key, foreign keys, " +
-        "check and unique constraints, and indexes with key column order and declared key width, leaving " +
-        "hypothetical ones to get_index_health. Call " +
-        "it before query_table to learn exact column names and types; for a view's SQL text use " +
+        "Returns the full structure of one table or view: first, in 'table', its description (the " +
+        "MS_Description extended property, null when there is none) and its other extended properties; " +
+        "then columns with an unambiguous type_declaration (such as 'nvarchar(250)'), max_length_chars, " +
+        "every extended property, computed-column definitions and whether they are persisted; plus primary " +
+        "key, foreign keys, check and unique constraints, and indexes with key column order and declared key " +
+        "width, leaving hypothetical ones to get_index_health. Call it before query_table to learn what the " +
+        "table is for and the exact column names and types; for a view's SQL text use " +
         "get_view_definition. max_length is the raw sys.columns value in BYTES, so reason about text " +
         "length with type_declaration or max_length_chars.")]
     public string get_table_schema(
@@ -198,9 +199,9 @@ public sealed class SqlTools
 
     [McpServerTool(Title = "View definition", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
-        "Returns the CREATE VIEW text of one view together with its columns, in the same detail as " +
-        "get_table_schema. Use it to see how a view derives its data; for the objects it reads from " +
-        "use get_dependency_graph. A view the login can see but not read comes back with definition " +
+        "Returns the CREATE VIEW text of one view together with its description (MS_Description, null " +
+        "when there is none) and its columns, in the same detail as get_table_schema. Use it to see how " +
+        "a view derives its data; for the objects it reads from use get_dependency_graph. A view the login can see but not read comes back with definition " +
         "null and definition_visible false, which check_permissions explains.")]
     public string get_view_definition(
         [Description("Name of the database as registered in the configuration.")]
@@ -231,7 +232,8 @@ public sealed class SqlTools
 
     [McpServerTool(Title = "Stored procedure definition", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
-        "Returns the CREATE PROCEDURE text of one stored procedure. Use it to read or review a " +
+        "Returns the CREATE PROCEDURE text of one stored procedure, with its description (MS_Description, " +
+        "null when there is none) and other extended properties. Use it to read or review a " +
         "procedure found with list_procedures; this server never executes procedures. A procedure the " +
         "login can see but not read comes back with definition null and definition_visible false.")]
     public string get_procedure_definition(
@@ -261,7 +263,8 @@ public sealed class SqlTools
 
     [McpServerTool(Title = "User function definition", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
-        "Returns the CREATE FUNCTION text of one user-defined function. Use it to read or review a " +
+        "Returns the CREATE FUNCTION text of one user-defined function, with its description " +
+        "(MS_Description, null when there is none) and other extended properties. Use it to read or review a " +
         "function found with list_functions; this server never executes functions. A function the " +
         "login can see but not read comes back with definition null and definition_visible false.")]
     public string get_function_definition(

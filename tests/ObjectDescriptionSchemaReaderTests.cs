@@ -2,6 +2,7 @@
 // This software is provided "as is", without warranty of any kind. Use at your own risk.
 // See the LICENSE file for the full license text.
 
+using System.Data;
 using System.Text.Json;
 using Elekto.Mcp.Sql.Data;
 using Elekto.Mcp.Sql.Tests.Infrastructure;
@@ -17,6 +18,12 @@ namespace Elekto.Mcp.Sql.Tests;
 [TestFixture]
 public class ObjectDescriptionSchemaReaderTests
 {
+    private const string PriceDescription =
+        "Catálogo diário de produtos.\r\nNão é fonte de preço: ListPrice é o da véspera.";
+
+    /// <summary>7,500 bytes, the most an extended property holds, and past the 4,000 characters nvarchar(n) stops at.</summary>
+    private static readonly string LongDescription = new string('d', 7_499) + "!";
+
     private static TestDatabase _db = null!;
 
     private static SchemaReader Reader => new(_db.ConnectionString);
@@ -55,6 +62,30 @@ public class ObjectDescriptionSchemaReaderTests
         Execute(conn, "CREATE VIEW south.Stock AS SELECT PriceId FROM south.Price;");
         Execute(conn, "CREATE PROCEDURE north.Reprice AS SELECT 1 AS North;");
         Execute(conn, "CREATE PROCEDURE south.Reprice AS SELECT 1 AS South;");
+        Execute(conn, "CREATE FUNCTION north.Discount (@rate INT) RETURNS INT AS BEGIN RETURN @rate END;");
+        Execute(conn, "CREATE TABLE north.Wordy (WordyId INT NOT NULL);");
+        Execute(conn, "CREATE TABLE north.Blank (BlankId INT NOT NULL);");
+        Execute(conn, "CREATE TABLE north.Numbered (NumberedId INT NOT NULL);");
+
+        Describe(conn, "MS_Description", PriceDescription, "north", "TABLE", "Price");
+        Describe(conn, "MS_Description", "A code of the catalogue", "north", "TABLE", "Price", "ProductCode");
+        Describe(conn, "AGENTS.md", "Read the last row up to the date.", "north", "TABLE", "Price");
+        // south.Price, the other table of the name, has a property but no description.
+        Describe(conn, "Owner", "Sales", "south", "TABLE", "Price");
+
+        Describe(conn, "MS_Description", "The prices in force", "north", "VIEW", "Current_Price");
+        Describe(conn, "MS_DiagramPane1", "[0E232FF0-B466] Begin DesignProperties", "north", "VIEW", "Current_Price");
+        Describe(conn, "MS_DiagramPane2", "End", "north", "VIEW", "Current_Price");
+        Describe(conn, "MS_DiagramPaneCount", 2, "north", "VIEW", "Current_Price");
+        Describe(conn, "microsoft_database_tools_support", 1, "north", "VIEW", "Current_Price");
+
+        Describe(conn, "MS_Description", "Recomputes every price", "north", "PROCEDURE", "Reprice");
+        Describe(conn, "MS_Description", "The discount for a rate", "north", "FUNCTION", "Discount");
+        // varchar, as an nvarchar value stops at 3,750 characters.
+        Describe(conn, "MS_Description", new SqlParameter("@value", SqlDbType.VarChar, 8_000) { Value = LongDescription },
+            "north", "TABLE", "Wordy");
+        Describe(conn, "MS_Description", "  \r\n ", "north", "TABLE", "Blank");
+        Describe(conn, "MS_Description", 42, "north", "TABLE", "Numbered");
     }
 
     [OneTimeTearDown]
@@ -66,6 +97,21 @@ public class ObjectDescriptionSchemaReaderTests
     {
         using var cmd = conn.CreateCommand();
         cmd.CommandText = sql;
+        cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>Adds an extended property to an object of a schema, or to a column of it.</summary>
+    private static void Describe(
+        SqlConnection conn, string name, object value, string schema, string type, string objectName, string? column = null)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"""
+            EXEC sp_addextendedproperty @name = @name, @value = @value,
+                @level0type = 'SCHEMA', @level0name = '{schema}', @level1type = '{type}', @level1name = '{objectName}'
+                {(column is null ? "" : $", @level2type = 'COLUMN', @level2name = '{column}'")};
+            """;
+        cmd.Parameters.AddWithValue("@name", name);
+        cmd.Parameters.Add(value as SqlParameter ?? new SqlParameter("@value", value));
         cmd.ExecuteNonQuery();
     }
 
@@ -181,6 +227,141 @@ public class ObjectDescriptionSchemaReaderTests
         {
             Assert.That(Names(rows, "schema_name"), Is.EqualTo(new[] { "north", "south" }));
             Assert.That(rows[0].TryGetProperty("object_id", out _), Is.False);
+        });
+    }
+
+    #endregion
+
+    #region Structure and definitions
+
+    [Test]
+    public void GetTableSchema_Description_ComesWholeAndBeforeTheColumns()
+    {
+        var json = Reader.GetTableSchema("Price", "north");
+        var table = Parse(json).GetProperty("table");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(json, Does.StartWith("{\"table\":"));
+            Assert.That(table.GetProperty("schema").GetString(), Is.EqualTo("north"));
+            Assert.That(table.GetProperty("name").GetString(), Is.EqualTo("Price"));
+            Assert.That(table.GetProperty("type").GetString(), Is.EqualTo("table"));
+            Assert.That(table.GetProperty("description").GetString(), Is.EqualTo(PriceDescription));
+        });
+    }
+
+    [Test]
+    public void GetTableSchema_OtherProperties_LeaveTheDescriptionOut()
+    {
+        var properties = Parse(Reader.GetTableSchema("Price", "north")).GetProperty("table").GetProperty("extended_properties");
+
+        Assert.That(properties.EnumerateObject().Select(p => (p.Name, p.Value.GetString())),
+            Is.EqualTo(new[] { ("AGENTS.md", "Read the last row up to the date.") }));
+    }
+
+    [Test]
+    public void GetTableSchema_ColumnProperties_StayAsTheyWere()
+    {
+        var column = Parse(Reader.GetTableSchema("Price", "north")).GetProperty("columns")[0];
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(column.GetProperty("description").GetString(), Is.EqualTo("A code of the catalogue"));
+            Assert.That(column.GetProperty("extended_properties").GetProperty("MS_Description").GetString(),
+                Is.EqualTo("A code of the catalogue"));
+        });
+    }
+
+    [Test]
+    public void GetTableSchema_WithoutADescription_SaysNull_NotTheOtherTablesOfTheName()
+    {
+        var table = Parse(Reader.GetTableSchema("Price", "south")).GetProperty("table");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(table.GetProperty("description").ValueKind, Is.EqualTo(JsonValueKind.Null));
+            Assert.That(table.GetProperty("extended_properties").GetProperty("Owner").GetString(), Is.EqualTo("Sales"));
+        });
+    }
+
+    [Test]
+    public void GetTableSchema_LongDescription_IsNotCut()
+    {
+        var table = Parse(Reader.GetTableSchema("Wordy", "north")).GetProperty("table");
+
+        Assert.That(table.GetProperty("description").GetString(), Is.EqualTo(LongDescription));
+    }
+
+    [Test]
+    public void GetTableSchema_BlankDescription_CountsAsNone()
+    {
+        var table = Parse(Reader.GetTableSchema("Blank", "north")).GetProperty("table");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(table.GetProperty("description").ValueKind, Is.EqualTo(JsonValueKind.Null));
+            Assert.That(table.GetProperty("extended_properties").EnumerateObject(), Is.Empty);
+        });
+    }
+
+    [Test]
+    public void GetTableSchema_DescriptionThatIsNotText_IsShownAsAProperty()
+    {
+        var table = Parse(Reader.GetTableSchema("Numbered", "north")).GetProperty("table");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(table.GetProperty("description").ValueKind, Is.EqualTo(JsonValueKind.Null));
+            Assert.That(table.GetProperty("extended_properties").GetProperty("MS_Description").GetInt32(), Is.EqualTo(42));
+        });
+    }
+
+    [Test]
+    public void GetViewDefinition_HasTheDescription_WithoutTheDiagramOfManagementStudio()
+    {
+        var definition = Parse(Reader.GetViewDefinition("Current_Price", "north")).GetProperty("definition")[0];
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(definition.GetProperty("description").GetString(), Is.EqualTo("The prices in force"));
+            Assert.That(definition.GetProperty("extended_properties").EnumerateObject(), Is.Empty);
+            Assert.That(definition.EnumerateObject().Select(p => p.Name).ToList().IndexOf("description"),
+                Is.LessThan(definition.EnumerateObject().Select(p => p.Name).ToList().IndexOf("definition")));
+        });
+    }
+
+    [Test]
+    public void GetProcedureDefinition_EachOfTheName_HasItsOwnDescription()
+    {
+        var rows = Parse(Reader.GetProcedureDefinition("Reprice", schema: null));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(rows[0].GetProperty("description").GetString(), Is.EqualTo("Recomputes every price"));
+            Assert.That(rows[1].GetProperty("description").ValueKind, Is.EqualTo(JsonValueKind.Null));
+        });
+    }
+
+    [Test]
+    public void GetFunctionDefinition_HasTheDescription()
+    {
+        var row = Parse(Reader.GetFunctionDefinition("Discount", "north"))[0];
+
+        Assert.That(row.GetProperty("description").GetString(), Is.EqualTo("The discount for a rate"));
+    }
+
+    [Test]
+    public void ReaderThatCannotSeeDefinitions_StillGetsTheDescription()
+    {
+        var reader = _db.ReaderAs(TestDatabase.ReaderLogin);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(Parse(reader.GetTableSchema("Price", "north")).GetProperty("table").GetProperty("description").GetString(),
+                Is.EqualTo(PriceDescription));
+            var view = Parse(reader.GetViewDefinition("Current_Price", "north")).GetProperty("definition")[0];
+            Assert.That(view.GetProperty("definition_visible").GetBoolean(), Is.False);
+            Assert.That(view.GetProperty("description").GetString(), Is.EqualTo("The prices in force"));
         });
     }
 

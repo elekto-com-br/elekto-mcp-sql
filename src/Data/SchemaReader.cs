@@ -443,6 +443,7 @@ public sealed partial class SchemaReader
         using var conn = OpenConnection();
 
         var target = ResolveTableOrView(conn, table, schema);
+        var description = ReadObjectDescription(conn, target.ObjectId);
         var columns = ReadColumns(conn, target.ObjectId);
 
         using var cmdPk = CreateCommand(conn, """
@@ -540,6 +541,15 @@ public sealed partial class SchemaReader
 
         return JsonSerializer.Serialize(new
         {
+            // First, so that what the object is for is read before its columns.
+            table = new
+            {
+                schema = target.Schema,
+                name = target.Name,
+                type = target.Kind,
+                description = description.Text,
+                extended_properties = description.OtherProperties
+            },
             columns,
             primary_keys = JsonDocument.Parse(primaryKeys).RootElement,
             foreign_keys = JsonDocument.Parse(foreignKeys).RootElement,
@@ -740,8 +750,23 @@ public sealed partial class SchemaReader
         return rows.ConvertAll(row =>
         {
             var objectId = (int)row["object_id"]!;
-            row.Remove("object_id");
-            return (objectId, row);
+            var description = ReadObjectDescription(conn, objectId);
+
+            // Before the definition, which can run to thousands of lines.
+            var described = new Dictionary<string, object?>();
+            foreach (var (name, value) in row)
+            {
+                if (name == "object_id") continue;
+                if (name == "definition")
+                {
+                    described["description"] = description.Text;
+                    described["extended_properties"] = description.OtherProperties;
+                }
+
+                described[name] = value;
+            }
+
+            return (objectId, described);
         });
     }
 
