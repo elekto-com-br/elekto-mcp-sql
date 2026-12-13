@@ -114,8 +114,8 @@ public sealed class SqlTools
 
     [McpServerTool(Title = "List schemas", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
-        "Lists the user schemas of a database with their owners, leaving out system schemas. Use it " +
-        "to learn the names the 'schema' filter of the other tools accepts; for object counts and " +
+        "Lists the user schemas of a database with their owners, leaving out system schemas; a schema " +
+        "with a description (MS_Description) carries it. Use it to learn the names the 'schema' filter of the other tools accepts; for object counts and " +
         "sizes per schema use get_schema_summary instead.")]
     public string list_schemas(
         [Description("Name of the database as registered in the configuration.")] string database)
@@ -123,8 +123,9 @@ public sealed class SqlTools
 
     [McpServerTool(Title = "List tables", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
-        "Lists user tables with schema, approximate row count, data and index size in MB, and " +
-        "creation and modification dates. Use it to find tables by name or schema and to spot the " +
+        "Lists user tables with schema, approximate row count, data and index size in MB, creation and " +
+        "modification dates and, for a table that has one, its description (MS_Description, the first 500 " +
+        "characters; get_table_schema returns it whole). Use it to find tables by name or schema and to spot the " +
         "large ones; to find tables by a column they hold use find_columns, and for one table's " +
         "columns and keys use get_table_schema. Narrow large databases with schema and name_pattern.")]
     public string list_tables(
@@ -141,12 +142,13 @@ public sealed class SqlTools
 
     [McpServerTool(Title = "Table structure", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
-        "Returns the full structure of one table or view: columns with an unambiguous " +
-        "type_declaration (such as 'nvarchar(250)'), max_length_chars, every extended property, " +
-        "computed-column definitions and whether they are persisted; plus primary key, foreign keys, " +
-        "check and unique constraints, and indexes with key column order and declared key width, leaving " +
-        "hypothetical ones to get_index_health. Call " +
-        "it before query_table to learn exact column names and types; for a view's SQL text use " +
+        "Returns the full structure of one table or view: first, in 'table', its description (the " +
+        "MS_Description extended property, null when there is none) and its other extended properties; " +
+        "then columns with an unambiguous type_declaration (such as 'nvarchar(250)'), max_length_chars, " +
+        "every extended property, computed-column definitions and whether they are persisted; plus primary " +
+        "key, foreign keys, check and unique constraints, and indexes with key column order and declared key " +
+        "width, leaving hypothetical ones to get_index_health. Call it before query_table to learn what the " +
+        "table is for and the exact column names and types; for a view's SQL text use " +
         "get_view_definition. max_length is the raw sys.columns value in BYTES, so reason about text " +
         "length with type_declaration or max_length_chars.")]
     public string get_table_schema(
@@ -154,7 +156,8 @@ public sealed class SqlTools
         string database,
         [Description("Table name, bare, with no schema prefix. Example: 'GenericSecurity'")]
         string table,
-        [Description("Table schema. Empty searches every schema. Example: 'Feeder'")]
+        [Description("Table schema. Empty searches every schema; when several hold the name, the call is " +
+                     "refused and the error names them. Example: 'Feeder'")]
         string schema = "")
         => ToolResponse.Guard(nameof(get_table_schema),
             () => GetReader(database).GetTableSchema(table, Optional(schema)));
@@ -181,7 +184,8 @@ public sealed class SqlTools
 
     [McpServerTool(Title = "List views", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
-        "Lists user views with their schema. Use it to find views by name or schema; for a view's " +
+        "Lists user views with their schema and, for a view that has one, its description (MS_Description, " +
+        "the first 500 characters; get_view_definition returns it whole). Use it to find views by name or schema; for a view's " +
         "columns and SQL text use get_view_definition, and for tables use list_tables. Narrow large " +
         "databases with schema and name_pattern.")]
     public string list_views(
@@ -197,16 +201,17 @@ public sealed class SqlTools
 
     [McpServerTool(Title = "View definition", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
-        "Returns the CREATE VIEW text of one view together with its columns, in the same detail as " +
-        "get_table_schema. Use it to see how a view derives its data; for the objects it reads from " +
-        "use get_dependency_graph. A view the login can see but not read comes back with definition " +
+        "Returns the CREATE VIEW text of one view together with its description (MS_Description, null " +
+        "when there is none) and its columns, in the same detail as get_table_schema. Use it to see how " +
+        "a view derives its data; for the objects it reads from use get_dependency_graph. A view the login can see but not read comes back with definition " +
         "null and definition_visible false, which check_permissions explains.")]
     public string get_view_definition(
         [Description("Name of the database as registered in the configuration.")]
         string database,
         [Description("View name, bare, with no schema prefix.")]
         string view,
-        [Description("View schema. Empty searches every schema. Example: 'Feeder'")]
+        [Description("View schema. Empty searches every schema; when several hold the name, the call is " +
+                     "refused and the error names them. Example: 'Feeder'")]
         string schema = "")
         => ToolResponse.Guard(nameof(get_view_definition),
             () => GetReader(database).GetViewDefinition(view, Optional(schema)));
@@ -214,8 +219,10 @@ public sealed class SqlTools
     [McpServerTool(Title = "List stored procedures", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
         "Lists the user stored procedures the login can see, with line count, join count and number " +
-        "of referenced objects as rough complexity metrics. Use it to find procedures and pick the " +
-        "complex ones; for one procedure's text use get_procedure_definition. definition_visible is " +
+        "of referenced objects as rough complexity metrics and, for a procedure that has one, its " +
+        "description (MS_Description, the first 500 characters). Use it to find procedures and pick the " +
+        "complex ones, narrowing large databases with schema and name_pattern; for one procedure's text " +
+        "use get_procedure_definition. definition_visible is " +
         "false, and the metrics null, for a procedure whose text is hidden from the login; " +
         "referenced_object_count is null when the login cannot read dependencies. SQL Server leaves " +
         "out procedures the login has no permission on without an error: get_database_overview says " +
@@ -224,12 +231,17 @@ public sealed class SqlTools
         [Description("Name of the database as registered in the configuration.")]
         string database,
         [Description("Filter by schema name. Empty means every schema. Example: 'Feeder'")]
-        string schema = "")
-        => ToolResponse.Guard(nameof(list_procedures), () => GetReader(database).ListProcedures(Optional(schema)));
+        string schema = "",
+        [Description("Filter by procedure name. A pattern without % matches anywhere in the name; add % " +
+                     "yourself for a prefix or suffix match. Empty means every procedure.")]
+        string name_pattern = "")
+        => ToolResponse.Guard(nameof(list_procedures),
+            () => GetReader(database).ListProcedures(Optional(schema), Optional(name_pattern)));
 
     [McpServerTool(Title = "Stored procedure definition", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
-        "Returns the CREATE PROCEDURE text of one stored procedure. Use it to read or review a " +
+        "Returns the CREATE PROCEDURE text of one stored procedure, with its description (MS_Description, " +
+        "null when there is none) and other extended properties. Use it to read or review a " +
         "procedure found with list_procedures; this server never executes procedures. A procedure the " +
         "login can see but not read comes back with definition null and definition_visible false.")]
     public string get_procedure_definition(
@@ -237,7 +249,8 @@ public sealed class SqlTools
         string database,
         [Description("Stored procedure name, bare, with no schema prefix.")]
         string procedure,
-        [Description("Procedure schema. Empty searches every schema. Example: 'Feeder'")]
+        [Description("Procedure schema. Empty searches every schema and returns each procedure of that name, with " +
+                     "its schema. Example: 'Feeder'")]
         string schema = "")
         => ToolResponse.Guard(nameof(get_procedure_definition),
             () => GetReader(database).GetProcedureDefinition(procedure, Optional(schema)));
@@ -245,20 +258,25 @@ public sealed class SqlTools
     [McpServerTool(Title = "List user functions", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
         "Lists the user-defined functions the login can see (scalar, inline table-valued and " +
-        "multi-statement table-valued), with the same complexity metrics and visibility flags as " +
-        "list_procedures. Use it to find functions; for one function's text use " +
-        "get_function_definition. SQL Server leaves out functions the login has no permission on " +
+        "multi-statement table-valued), with the same complexity metrics, descriptions and visibility " +
+        "flags as list_procedures. Use it to find functions, narrowing large databases with schema and " +
+        "name_pattern; for one function's text use get_function_definition. SQL Server leaves out functions the login has no permission on " +
         "without an error: get_database_overview says whether that happens, check_permissions why.")]
     public string list_functions(
         [Description("Name of the database as registered in the configuration.")]
         string database,
         [Description("Filter by schema name. Empty means every schema. Example: 'Feeder'")]
-        string schema = "")
-        => ToolResponse.Guard(nameof(list_functions), () => GetReader(database).ListFunctions(Optional(schema)));
+        string schema = "",
+        [Description("Filter by function name. A pattern without % matches anywhere in the name; add % " +
+                     "yourself for a prefix or suffix match. Empty means every function.")]
+        string name_pattern = "")
+        => ToolResponse.Guard(nameof(list_functions),
+            () => GetReader(database).ListFunctions(Optional(schema), Optional(name_pattern)));
 
     [McpServerTool(Title = "User function definition", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description(
-        "Returns the CREATE FUNCTION text of one user-defined function. Use it to read or review a " +
+        "Returns the CREATE FUNCTION text of one user-defined function, with its description " +
+        "(MS_Description, null when there is none) and other extended properties. Use it to read or review a " +
         "function found with list_functions; this server never executes functions. A function the " +
         "login can see but not read comes back with definition null and definition_visible false.")]
     public string get_function_definition(
@@ -266,7 +284,8 @@ public sealed class SqlTools
         string database,
         [Description("Function name, bare, with no schema prefix.")]
         string function,
-        [Description("Function schema. Empty searches every schema. Example: 'Feeder'")]
+        [Description("Function schema. Empty searches every schema and returns each function of that name, with " +
+                     "its schema. Example: 'Feeder'")]
         string schema = "")
         => ToolResponse.Guard(nameof(get_function_definition),
             () => GetReader(database).GetFunctionDefinition(function, Optional(schema)));
@@ -276,8 +295,9 @@ public sealed class SqlTools
         "Runs a SELECT on one table or view, with optional column list, filter, ordering, grouping, " +
         "aggregates (COUNT, SUM, AVG, MIN, MAX), pagination and random sampling, and returns the rows " +
         "in an object with row_count and a measured 'truncated' flag, so a short result is never " +
-        "mistaken for a complete one. Rows are capped by the database's max_query_rows. Call " +
-        "get_table_schema first for exact column names; for null ratios, distinct counts and frequent " +
+        "mistaken for a complete one. Rows are capped by the database's max_query_rows. When the table has " +
+        "a description (MS_Description), 'table' carries it, cut at 500 characters: read it before the rows, " +
+        "as it may say what they are not. Call get_table_schema first for exact column names; for null ratios, distinct counts and frequent " +
         "values use get_data_profile instead of paging through rows. Reads actual data; never runs " +
         "INSERT, UPDATE, DELETE or procedures.")]
     public string query_table(

@@ -113,7 +113,8 @@ public sealed partial class SchemaReader
     /// <summary>A collation name as sys.columns reports it, checked before it is written into a statement.</summary>
     private static readonly Regex CollationPattern = new(@"^[A-Za-z0-9_]+$", RegexOptions.Compiled);
 
-    private sealed record TableRef(int ObjectId, string Schema, string Name);
+    /// <param name="Kind">"table" or "view".</param>
+    private sealed record TableRef(int ObjectId, string Schema, string Name, string Kind);
 
     private sealed record StatisticsSettings(int CompatibilityLevel, bool AutoCreate, bool AutoUpdate, bool AutoUpdateAsync);
 
@@ -246,33 +247,27 @@ public sealed partial class SchemaReader
     /// </remarks>
     private TableRef ResolveTableOrView(SqlConnection conn, string table, string? schema)
     {
-        var matches = new List<TableRef>();
-        using (var cmd = CreateCommand(conn, """
-            SELECT o.object_id, s.name, o.name
-            FROM sys.objects o
-            JOIN sys.schemas s ON s.schema_id = o.schema_id
-            WHERE o.name = @table
-              AND (@schema IS NULL OR s.name = @schema)
-              AND o.type IN ('U', 'V')
-            ORDER BY s.name;
-            """))
-        {
-            cmd.Parameters.AddWithValue("@table", table);
-            cmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-                matches.Add(new TableRef(reader.GetInt32(0), reader.GetString(1), reader.GetString(2)));
-        }
-
+        var matches = FindTablesAndViews(conn, table, schema);
         if (matches.Count == 1) return matches[0];
 
         if (matches.Count > 1)
+            throw InSeveralSchemas(table, "table", matches.ConvertAll(m => (m.Schema, m.Kind)));
+
+        if (schema is not null && CatalogViewSchemas.Contains(schema))
             throw new ToolInputException(
-                $"'{table}' exists in more than one schema: {string.Join(", ", matches.Select(m => m.Schema))}.",
-                "Pass 'schema' to say which one.",
-                new { schema = matches[0].Schema, table });
+                $"This tool covers user tables and views, not the system views of '{schema}'.",
+                "query_table reads them; with top 1 and no 'columns' it shows the columns they have.",
+                null);
 
         var where = schema is null ? "" : $" in schema '{schema}'";
+        var elsewhere = schema is null ? [] : FindTablesAndViews(conn, table, schema: null);
+        if (elsewhere.Count > 0)
+            throw new ToolInputException(
+                $"No table or view named '{table}'{where} is visible to this login, but the name exists in "
+                + $"{string.Join(", ", elsewhere.Select(m => $"{m.Schema} ({m.Kind})"))}.",
+                "Repeat the call with the schema that holds it.",
+                new { table, schema = elsewhere[0].Schema });
+
         var probe = ProbeAccess(conn);
         throw new ToolInputException(
             $"No table or view named '{table}'{where} is visible to this login.",
@@ -287,6 +282,40 @@ public sealed partial class SchemaReader
                       + "without an error. list_tables lists what the login can see; " + CheckPermissionsHint,
             null);
     }
+
+    /// <summary>The tables and views of that name the login can see, in one schema or, with none given, in all.</summary>
+    private List<TableRef> FindTablesAndViews(SqlConnection conn, string table, string? schema)
+    {
+        using var cmd = CreateCommand(conn, """
+            SELECT o.object_id, s.name, o.name, CASE o.type WHEN 'U' THEN 'table' ELSE 'view' END
+            FROM sys.objects o
+            JOIN sys.schemas s ON s.schema_id = o.schema_id
+            WHERE o.name = @table
+              AND (@schema IS NULL OR s.name = @schema)
+              AND o.type IN ('U', 'V')
+            ORDER BY s.name;
+            """);
+        cmd.Parameters.AddWithValue("@table", table);
+        cmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
+
+        var matches = new List<TableRef>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            matches.Add(new TableRef(reader.GetInt32(0), reader.GetString(1), reader.GetString(2), reader.GetString(3)));
+        return matches;
+    }
+
+    /// <summary>The schemas of SQL Server's own views, which sys.objects leaves out.</summary>
+    private static readonly HashSet<string> CatalogViewSchemas = new(StringComparer.OrdinalIgnoreCase) { "sys", "INFORMATION_SCHEMA" };
+
+    /// <summary>
+    /// The refusal of a name that several schemas hold. It names each schema with what it holds there, so the call
+    /// can be repeated without another listing.
+    /// </summary>
+    private static ToolInputException InSeveralSchemas(string name, string parameter, List<(string Schema, string Kind)> found) =>
+        new($"'{name}' exists in more than one schema: {string.Join(", ", found.Select(f => $"{f.Schema} ({f.Kind})"))}.",
+            "Repeat the call with one of them in 'schema'.",
+            new Dictionary<string, string> { [parameter] = name, ["schema"] = found[0].Schema });
 
     private StatisticsSettings ReadStatisticsSettings(SqlConnection conn)
     {

@@ -293,6 +293,24 @@ public class SchemaReaderTests
         Assert.That(names, Has.Member("fn_InstrumentosVencendoEm"));
     }
 
+    [TestCase("Resumo", "sp_ResumoPosicao")]
+    [TestCase("sp_Obter%", "sp_ObterInstrumento")]
+    public void ListProcedures_NamePattern_Filters(string pattern, string expected)
+    {
+        var rows = ParseArray(_reader.ListProcedures(schema: null, namePattern: pattern));
+
+        Assert.That(rows.Select(r => r.GetProperty("procedure_name").GetString()), Is.EqualTo(new[] { expected }));
+    }
+
+    [TestCase("Vencendo", "fn_InstrumentosVencendoEm")]
+    [TestCase("%AcimaDe", "fn_PosicoesAcimaDe")]
+    public void ListFunctions_NamePattern_Filters(string pattern, string expected)
+    {
+        var rows = ParseArray(_reader.ListFunctions(schema: null, namePattern: pattern));
+
+        Assert.That(rows.Select(r => r.GetProperty("function_name").GetString()), Is.EqualTo(new[] { expected }));
+    }
+
     [Test]
     public void ListFunctions_ExposesCorrectTypes()
     {

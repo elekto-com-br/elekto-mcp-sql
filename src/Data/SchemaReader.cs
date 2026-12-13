@@ -208,20 +208,22 @@ public sealed partial class SchemaReader
     public string ListSchemas()
     {
         using var conn = OpenConnection();
-        using var cmd = CreateCommand(conn, """
+        using var cmd = CreateCommand(conn, $"""
             SELECT s.name AS schema_name,
-                   p.name AS owner
+                   p.name AS owner,
+                   ep.value AS description
             FROM sys.schemas s
             -- LEFT, because a login without VIEW DEFINITION may not see the owner, and the schema
             -- must not disappear with it.
             LEFT JOIN sys.database_principals p ON s.principal_id = p.principal_id
+            {DescriptionJoin(3, "s.schema_id")}
             WHERE s.name NOT IN ('sys','guest','INFORMATION_SCHEMA',
                                  'db_owner','db_accessadmin','db_securityadmin',
                                  'db_ddladmin','db_backupoperator','db_datareader',
                                  'db_datawriter','db_denydatareader','db_denydatawriter')
             ORDER BY s.name;
             """);
-        return QueryToJson(cmd);
+        return JsonSerializer.Serialize(DescribedRows(cmd));
     }
 
     /// <summary>
@@ -319,36 +321,40 @@ public sealed partial class SchemaReader
                 t.create_date,
                 t.modify_date,
                 CAST(COALESCE(pg.data_pages, 0) * 8.0 / 1024 AS DECIMAL(18,2)) AS data_mb,
-                CAST(COALESCE(pg.index_pages, 0) * 8.0 / 1024 AS DECIMAL(18,2)) AS index_mb
+                CAST(COALESCE(pg.index_pages, 0) * 8.0 / 1024 AS DECIMAL(18,2)) AS index_mb,
+                ep.value AS description
             FROM sys.tables t
             JOIN sys.schemas s ON t.schema_id = s.schema_id
             {TableRowsAndPages}
+            {DescriptionJoin(1, "t.object_id")}
             WHERE (@schema IS NULL OR s.name = @schema)
               AND (@namePattern IS NULL OR t.name LIKE @namePattern)
             ORDER BY s.name, t.name;
             """);
         cmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@namePattern", ToLikePattern(namePattern));
-        return QueryToJson(cmd);
+        return JsonSerializer.Serialize(DescribedRows(cmd));
     }
 
     public string ListViews(string? schema, string? namePattern = null)
     {
         using var conn = OpenConnection();
-        using var cmd = CreateCommand(conn, """
+        using var cmd = CreateCommand(conn, $"""
             SELECT s.name AS schema_name,
                    v.name AS view_name,
                    v.is_replicated,
-                   v.with_check_option
+                   v.with_check_option,
+                   ep.value AS description
             FROM sys.views v
             JOIN sys.schemas s ON v.schema_id = s.schema_id
+            {DescriptionJoin(1, "v.object_id")}
             WHERE (@schema IS NULL OR s.name = @schema)
               AND (@namePattern IS NULL OR v.name LIKE @namePattern)
             ORDER BY s.name, v.name;
             """);
         cmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@namePattern", ToLikePattern(namePattern));
-        return QueryToJson(cmd);
+        return JsonSerializer.Serialize(DescribedRows(cmd));
     }
 
     /// <summary>
@@ -378,7 +384,7 @@ public sealed partial class SchemaReader
             """;
     }
 
-    public string ListProcedures(string? schema)
+    public string ListProcedures(string? schema, string? namePattern = null)
     {
         using var conn = OpenConnection();
         var probe = ProbeAccess(conn);
@@ -388,18 +394,22 @@ public sealed partial class SchemaReader
                 p.name AS procedure_name,
                 p.create_date,
                 p.modify_date,
-                {ModuleMetricsSql("p", probe.ReadSqlDependencies)}
+                {ModuleMetricsSql("p", probe.ReadSqlDependencies)},
+                ep.value AS description
             FROM sys.procedures p
             JOIN sys.schemas s ON p.schema_id = s.schema_id
             LEFT JOIN sys.sql_modules m ON m.object_id = p.object_id
+            {DescriptionJoin(1, "p.object_id")}
             WHERE (@schema IS NULL OR s.name = @schema)
+              AND (@namePattern IS NULL OR p.name LIKE @namePattern)
             ORDER BY s.name, p.name;
             """);
         cmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
-        return QueryToJson(cmd);
+        cmd.Parameters.AddWithValue("@namePattern", ToLikePattern(namePattern));
+        return JsonSerializer.Serialize(DescribedRows(cmd));
     }
 
-    public string ListFunctions(string? schema)
+    public string ListFunctions(string? schema, string? namePattern = null)
     {
         using var conn = OpenConnection();
         var probe = ProbeAccess(conn);
@@ -414,22 +424,31 @@ public sealed partial class SchemaReader
                 END AS function_type,
                 o.create_date,
                 o.modify_date,
-                {ModuleMetricsSql("o", probe.ReadSqlDependencies)}
+                {ModuleMetricsSql("o", probe.ReadSqlDependencies)},
+                ep.value AS description
             FROM sys.objects o
             JOIN sys.schemas s ON o.schema_id = s.schema_id
             LEFT JOIN sys.sql_modules m ON m.object_id = o.object_id
+            {DescriptionJoin(1, "o.object_id")}
             WHERE o.type IN ('FN','IF','TF')
               AND (@schema IS NULL OR s.name = @schema)
+              AND (@namePattern IS NULL OR o.name LIKE @namePattern)
             ORDER BY s.name, o.name;
             """);
         cmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
-        return QueryToJson(cmd);
+        cmd.Parameters.AddWithValue("@namePattern", ToLikePattern(namePattern));
+        return JsonSerializer.Serialize(DescribedRows(cmd));
     }
 
     #endregion
 
     #region Table Schema
 
+    /// <summary>
+    /// The structure of one table or view. The name is resolved to one object first, and everything is read by
+    /// its object_id: read by name, with no schema given, the tables of that name in every schema came back
+    /// merged into one that does not exist, columns, keys and all.
+    /// </summary>
     public string GetTableSchema(string table, string? schema)
     {
         ValidateIdentifier(table, nameof(table));
@@ -437,7 +456,9 @@ public sealed partial class SchemaReader
 
         using var conn = OpenConnection();
 
-        var columns = ReadColumns(conn, table, schema);
+        var target = ResolveTableOrView(conn, table, schema);
+        var description = ReadObjectDescription(conn, target.ObjectId);
+        var columns = ReadColumns(conn, target.ObjectId);
 
         using var cmdPk = CreateCommand(conn, """
             SELECT c.name AS column_name,
@@ -446,15 +467,11 @@ public sealed partial class SchemaReader
             FROM sys.indexes i
             JOIN sys.index_columns ic ON i.object_id = ic.object_id AND i.index_id = ic.index_id
             JOIN sys.columns c        ON ic.object_id = c.object_id AND ic.column_id = c.column_id
-            JOIN sys.objects o        ON i.object_id = o.object_id
-            JOIN sys.schemas s        ON o.schema_id = s.schema_id
             WHERE i.is_primary_key = 1
-              AND o.name = @table
-              AND (@schema IS NULL OR s.name = @schema)
+              AND i.object_id = @objectId
             ORDER BY ic.key_ordinal;
             """);
-        cmdPk.Parameters.AddWithValue("@table", table);
-        cmdPk.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
+        cmdPk.Parameters.AddWithValue("@objectId", target.ObjectId);
         var primaryKeys = QueryToJson(cmdPk);
 
         using var cmdFk = CreateCommand(conn, """
@@ -467,20 +484,16 @@ public sealed partial class SchemaReader
                    fk.update_referential_action_desc    AS on_update
             FROM sys.foreign_keys fk
             JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id
-            JOIN sys.objects  o_from ON fk.parent_object_id      = o_from.object_id
-            JOIN sys.schemas  s_from ON o_from.schema_id         = s_from.schema_id
             JOIN sys.columns  c_from ON fkc.parent_object_id     = c_from.object_id
                                     AND fkc.parent_column_id     = c_from.column_id
             JOIN sys.objects  o_to   ON fkc.referenced_object_id = o_to.object_id
             JOIN sys.schemas  s_to   ON o_to.schema_id           = s_to.schema_id
             JOIN sys.columns  c_to   ON fkc.referenced_object_id = c_to.object_id
                                     AND fkc.referenced_column_id = c_to.column_id
-            WHERE o_from.name = @table
-              AND (@schema IS NULL OR s_from.name = @schema)
+            WHERE fk.parent_object_id = @objectId
             ORDER BY fk.name, fkc.constraint_column_id;
             """);
-        cmdFk.Parameters.AddWithValue("@table", table);
-        cmdFk.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
+        cmdFk.Parameters.AddWithValue("@objectId", target.ObjectId);
         var foreignKeys = QueryToJson(cmdFk);
 
         using var cmdIdx = CreateCommand(conn, """
@@ -506,54 +519,51 @@ public sealed partial class SchemaReader
             FROM sys.indexes i
             JOIN sys.index_columns ic ON i.object_id = ic.object_id AND i.index_id = ic.index_id
             JOIN sys.columns c        ON ic.object_id = c.object_id AND ic.column_id = c.column_id
-            JOIN sys.objects o        ON i.object_id = o.object_id
-            JOIN sys.schemas s        ON o.schema_id = s.schema_id
             WHERE i.type > 0
               -- A hypothetical index holds no data and no query uses it; get_index_health lists them.
               AND i.is_hypothetical = 0
-              AND o.name = @table
-              AND (@schema IS NULL OR s.name = @schema)
+              AND i.object_id = @objectId
             GROUP BY i.name, i.type_desc, i.is_unique, i.filter_definition
             ORDER BY i.name;
             """);
-        cmdIdx.Parameters.AddWithValue("@table", table);
-        cmdIdx.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
+        cmdIdx.Parameters.AddWithValue("@objectId", target.ObjectId);
         var indexes = QueryToJson(cmdIdx);
 
         using var cmdChecks = CreateCommand(conn, """
             SELECT cc.name AS check_name,
                    cc.definition
             FROM sys.check_constraints cc
-            JOIN sys.objects o ON cc.parent_object_id = o.object_id
-            JOIN sys.schemas s ON o.schema_id = s.schema_id
-            WHERE o.name = @table
-              AND (@schema IS NULL OR s.name = @schema)
+            WHERE cc.parent_object_id = @objectId
             ORDER BY cc.name;
             """);
-        cmdChecks.Parameters.AddWithValue("@table", table);
-        cmdChecks.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
+        cmdChecks.Parameters.AddWithValue("@objectId", target.ObjectId);
         var checks = QueryToJson(cmdChecks);
 
         using var cmdUnique = CreateCommand(conn, """
             SELECT kc.name AS unique_constraint_name,
                    STRING_AGG(c.name, ', ') WITHIN GROUP (ORDER BY ic.key_ordinal) AS columns
             FROM sys.key_constraints kc
-            JOIN sys.objects o ON kc.parent_object_id = o.object_id
-            JOIN sys.schemas s ON o.schema_id = s.schema_id
             JOIN sys.index_columns ic ON ic.object_id = kc.parent_object_id AND ic.index_id = kc.unique_index_id
             JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
             WHERE kc.type = 'UQ'
-              AND o.name = @table
-              AND (@schema IS NULL OR s.name = @schema)
+              AND kc.parent_object_id = @objectId
             GROUP BY kc.name
             ORDER BY kc.name;
             """);
-        cmdUnique.Parameters.AddWithValue("@table", table);
-        cmdUnique.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
+        cmdUnique.Parameters.AddWithValue("@objectId", target.ObjectId);
         var uniques = QueryToJson(cmdUnique);
 
         return JsonSerializer.Serialize(new
         {
+            // First, so that what the object is for is read before its columns.
+            table = new
+            {
+                schema = target.Schema,
+                name = target.Name,
+                type = target.Kind,
+                description = description.Text,
+                extended_properties = description.OtherProperties
+            },
             columns,
             primary_keys = JsonDocument.Parse(primaryKeys).RootElement,
             foreign_keys = JsonDocument.Parse(foreignKeys).RootElement,
@@ -568,9 +578,9 @@ public sealed partial class SchemaReader
     /// an unambiguous <c>type_declaration</c>, the length in its declared unit, whether a computed
     /// column is persisted, and every extended property rather than only <c>MS_Description</c>.
     /// </summary>
-    private static List<Dictionary<string, object?>> ReadColumns(SqlConnection conn, string table, string? schema)
+    private static List<Dictionary<string, object?>> ReadColumns(SqlConnection conn, int objectId)
     {
-        var extendedProperties = ReadColumnExtendedProperties(conn, table, schema);
+        var extendedProperties = ReadColumnExtendedProperties(conn, objectId);
 
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
@@ -588,39 +598,34 @@ public sealed partial class SchemaReader
                    cc.is_persisted        AS is_persisted,
                    dc.definition          AS default_value
             FROM sys.columns c
-            JOIN sys.objects  o  ON c.object_id  = o.object_id
-            JOIN sys.schemas  s  ON o.schema_id  = s.schema_id
             JOIN sys.types    tp ON c.user_type_id = tp.user_type_id
             LEFT JOIN sys.default_constraints dc
                    ON c.default_object_id = dc.object_id
             LEFT JOIN sys.computed_columns cc
                    ON c.object_id = cc.object_id AND c.column_id = cc.column_id
-            WHERE o.name = @table
-              AND o.type IN ('U','V')
-              AND (@schema IS NULL OR s.name = @schema)
+            WHERE c.object_id = @objectId
             ORDER BY c.column_id;
             """;
-        cmd.Parameters.AddWithValue("@table", table);
-        cmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@objectId", objectId);
 
         var result = new List<Dictionary<string, object?>>();
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
         {
-            var name = reader.GetString(reader.GetOrdinal("column_name"));
+            var columnId = reader.GetInt32(reader.GetOrdinal("column_id"));
             var dataType = reader.GetString(reader.GetOrdinal("data_type"));
             var maxLength = reader.GetInt16(reader.GetOrdinal("max_length"));
             var precision = reader.GetByte(reader.GetOrdinal("precision"));
             var scale = reader.GetByte(reader.GetOrdinal("scale"));
 
-            var properties = extendedProperties.TryGetValue(name, out var found)
+            var properties = extendedProperties.TryGetValue(columnId, out var found)
                 ? found
                 : new Dictionary<string, object?>();
 
             result.Add(new Dictionary<string, object?>
             {
-                ["column_id"] = reader.GetInt32(reader.GetOrdinal("column_id")),
-                ["column_name"] = name,
+                ["column_id"] = columnId,
+                ["column_name"] = reader.GetString(reader.GetOrdinal("column_name")),
                 ["data_type"] = dataType,
                 // The declaration, unambiguous: 'nvarchar(250)', 'decimal(18,6)', 'char(3)'.
                 ["type_declaration"] = SqlTypeFormatter.Format(dataType, maxLength, precision, scale),
@@ -647,36 +652,30 @@ public sealed partial class SchemaReader
     }
 
     /// <summary>
-    /// Every extended property of every column of the object, by column name — not just
+    /// Every extended property of every column of the object, by column_id, not just
     /// <c>MS_Description</c>. Applications routinely keep their own conventions here (display
     /// formats, units, masks), and they are invisible to a reader that only asks for the description.
     /// </summary>
-    private static Dictionary<string, Dictionary<string, object?>> ReadColumnExtendedProperties(
-        SqlConnection conn, string table, string? schema)
+    private static Dictionary<int, Dictionary<string, object?>> ReadColumnExtendedProperties(SqlConnection conn, int objectId)
     {
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT c.name AS column_name,
+            SELECT ep.minor_id AS column_id,
                    ep.name AS property_name,
                    ep.value AS property_value
             FROM sys.extended_properties ep
-            JOIN sys.objects o ON ep.major_id = o.object_id
-            JOIN sys.schemas s ON o.schema_id = s.schema_id
-            JOIN sys.columns c ON c.object_id = ep.major_id AND c.column_id = ep.minor_id
             WHERE ep.class = 1
-              AND o.name = @table
-              AND o.type IN ('U','V')
-              AND (@schema IS NULL OR s.name = @schema)
-            ORDER BY c.column_id, ep.name;
+              AND ep.major_id = @objectId
+              AND ep.minor_id > 0
+            ORDER BY ep.minor_id, ep.name;
             """;
-        cmd.Parameters.AddWithValue("@table", table);
-        cmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@objectId", objectId);
 
-        var result = new Dictionary<string, Dictionary<string, object?>>(StringComparer.OrdinalIgnoreCase);
+        var result = new Dictionary<int, Dictionary<string, object?>>();
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
         {
-            var column = reader.GetString(0);
+            var column = reader.GetInt32(0);
             if (!result.TryGetValue(column, out var properties))
             {
                 properties = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
@@ -711,14 +710,22 @@ public sealed partial class SchemaReader
     /// </remarks>
     private string GetObjectDefinition(string objectName, string? schema, string[] types, string kind, string listingTool)
     {
+        using var conn = OpenConnection();
+        return JsonSerializer.Serialize(
+            ReadDefinitions(conn, objectName, schema, types, kind, listingTool).Select(d => d.Row));
+    }
+
+    private List<(int ObjectId, Dictionary<string, object?> Row)> ReadDefinitions(
+        SqlConnection conn, string objectName, string? schema, string[] types, string kind, string listingTool)
+    {
         // The type codes are this class's own constants, never caller input, so they are written into
         // the statement. Splitting a parameter instead (STRING_SPLIT) yields the database collation,
         // which conflicts with sys.objects.type wherever the two differ.
         var typeList = string.Join(", ", types.Select(t => $"'{t}'"));
 
-        using var conn = OpenConnection();
         using var cmd = CreateCommand(conn, $"""
-            SELECT s.name        AS schema_name,
+            SELECT o.object_id,
+                   s.name        AS schema_name,
                    o.name        AS object_name,
                    o.type_desc   AS object_type,
                    m.definition  AS definition,
@@ -730,7 +737,8 @@ public sealed partial class SchemaReader
             JOIN sys.schemas s ON o.schema_id = s.schema_id
             WHERE o.name = @name
               AND (@schema IS NULL OR s.name = @schema)
-              AND o.type IN ({typeList});
+              AND o.type IN ({typeList})
+            ORDER BY s.name;
             """);
         cmd.Parameters.AddWithValue("@name", objectName);
         cmd.Parameters.AddWithValue("@schema", (object?)schema ?? DBNull.Value);
@@ -753,23 +761,44 @@ public sealed partial class SchemaReader
             row["definition_hint"] = "The login can see this object but not its text, which needs VIEW DEFINITION. "
                                      + CheckPermissionsHint;
 
-        return JsonSerializer.Serialize(rows);
+        return rows.ConvertAll(row =>
+        {
+            var objectId = (int)row["object_id"]!;
+            var description = ReadObjectDescription(conn, objectId);
+
+            // Before the definition, which can run to thousands of lines.
+            var described = new Dictionary<string, object?>();
+            foreach (var (name, value) in row)
+            {
+                if (name == "object_id") continue;
+                if (name == "definition")
+                {
+                    described["description"] = description.Text;
+                    described["extended_properties"] = description.OtherProperties;
+                }
+
+                described[name] = value;
+            }
+
+            return (objectId, described);
+        });
     }
 
     public string GetViewDefinition(string view, string? schema)
     {
-        var definition = GetObjectDefinition(view, schema, ["V"], "view", "list_views");
-
         using var conn = OpenConnection();
+        var definitions = ReadDefinitions(conn, view, schema, ["V"], "view", "list_views");
+
+        // The columns are one view's. Those of every view of the name used to come back in one list.
+        if (definitions.Count > 1)
+            throw InSeveralSchemas(view, "view", definitions.ConvertAll(d => ((string)d.Row["schema_name"]!, "view")));
 
         // A view's columns live in sys.columns exactly as a table's do, so the same reader applies
         // and the view gets the unambiguous type declaration for free.
-        var columns = ReadColumns(conn, view, schema);
-
         return JsonSerializer.Serialize(new
         {
-            definition = JsonDocument.Parse(definition).RootElement,
-            columns
+            definition = definitions.Select(d => d.Row),
+            columns = ReadColumns(conn, definitions[0].ObjectId)
         });
     }
 
@@ -1583,6 +1612,7 @@ public sealed partial class SchemaReader
         using var conn = OpenConnection();
 
         List<Dictionary<string, object?>> rows;
+        var queried = new Dictionary<string, object?> { ["schema"] = effectiveSchema ?? "dbo", ["name"] = table };
         try
         {
             RefuseNamesReadAsRefusedFunctions(conn, ("where", whereNames), ("order_by", orderByNames));
@@ -1607,9 +1637,11 @@ public sealed partial class SchemaReader
         var truncated = rows.Count > top;
         if (truncated) rows.RemoveRange(top, rows.Count - top);
 
+        DescribeQueriedTable(conn, quotedTable, queried);
+
         var envelope = new Dictionary<string, object?>
         {
-            ["table"] = new { schema = effectiveSchema ?? "dbo", name = table },
+            ["table"] = queried,
             ["row_count"] = rows.Count,
             // Whether rows were left behind. Without this a caller cannot tell a table of 2 rows
             // from the first 2 rows of a table of five million, and will state the first with

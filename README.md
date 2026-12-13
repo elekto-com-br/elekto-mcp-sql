@@ -66,16 +66,16 @@ with no warranties of any kind.
 | `get_database_overview`    | High-level database summary (counts, size, connection metadata), and whether the login sees everything |
 | `check_permissions`        | What the connected login can and cannot see, the GRANT that completes it, and whether it could write |
 | `get_schema_summary`       | Aggregated metrics by schema (objects, rows, size)           |
-| `list_schemas`             | Schemas in a database (excluding system schemas)             |
-| `list_tables`              | User tables with schema, dates, approximate rows and estimated size; filterable by schema and name pattern |
-| `list_views`               | User views, filterable by schema and name pattern            |
+| `list_schemas`             | Schemas in a database (excluding system schemas), with the description of each that has one |
+| `list_tables`              | User tables with schema, dates, approximate rows, estimated size and description; filterable by schema and name pattern |
+| `list_views`               | User views, with the description of each that has one; filterable by schema and name pattern |
 | `find_columns`             | Every table and view holding a column whose name matches a pattern |
-| `list_procedures`          | User stored procedures (with basic complexity metrics)       |
-| `list_functions`           | User-defined functions (with basic complexity metrics)       |
-| `get_table_schema`         | Columns with unambiguous type declarations, all extended properties, PKs, FKs, checks, uniques and indexes with key order and declared key width |
-| `get_view_definition`      | DDL definition + columns of a view, with the same column detail |
-| `get_procedure_definition` | CREATE PROCEDURE text                                        |
-| `get_function_definition`  | CREATE FUNCTION text                                         |
+| `list_procedures`          | User stored procedures, with basic complexity metrics and description; filterable by schema and name pattern |
+| `list_functions`           | User-defined functions, with basic complexity metrics and description; filterable by schema and name pattern |
+| `get_table_schema`         | Description of one table or view, columns with unambiguous type declarations, all extended properties, PKs, FKs, checks, uniques and indexes with key order and declared key width |
+| `get_view_definition`      | DDL definition, description and columns of a view, with the same column detail |
+| `get_procedure_definition` | CREATE PROCEDURE text and description                        |
+| `get_function_definition`  | CREATE FUNCTION text and description                         |
 | `get_dependency_graph`     | Object dependency edges (FK + SQL dependencies)              |
 | `get_table_usage`          | References to a table across FKs and SQL modules             |
 | `get_data_profile`         | Column profile (null ratio, distinct count, min/max, top values); a column whose values SQL Server cannot compare, such as `xml`, `json` or `vector`, gets its row and null counts and the reason for the rest |
@@ -91,7 +91,7 @@ with no warranties of any kind.
 | `get_estimated_plan`       | The plan SQL Server would compile now for a stored procedure, given values for its parameters, or for one SELECT, summarized as a Query Store plan is; nothing runs, though compiling can create and update statistics (see [Limits and Security](#limits-and-security)) |
 | `compare_schemas`          | Compares table/column structure between two configured databases |
 | `generate_dependency_dot`  | Graphviz DOT dependency graph with node metadata (`node_kind`) |
-| `query_table`              | SELECT from a table or view with filtering, grouping, secure aggregates, sorting, sampling and pagination |
+| `query_table`              | SELECT from a table or view, with its description when it has one, and filtering, grouping, secure aggregates, sorting, sampling and pagination |
 
 ## Investigating slow queries and changed plans
 
@@ -195,7 +195,7 @@ Everything else — every other tool, every other field — is unchanged.
 
 ## Reading the Results
 
-Three things about the shape of what comes back are worth knowing before you rely on it.
+Five things about the shape of what comes back are worth knowing before you rely on it.
 
 ### Column types are reported twice, on purpose
 
@@ -219,6 +219,46 @@ Use `type_declaration` or `max_length_chars`. They cannot be misread.
 Columns also carry `extended_properties` — every property, not only `MS_Description` —
 so an application's own conventions (display formats, units, masks) are visible, and
 `is_persisted` for computed columns.
+
+### Descriptions come from the database, where it has them
+
+A name says little about a table, and nothing about what it must not be used for. Where the database
+says it, in the `MS_Description` extended property (the *Description* that SQL Server Management
+Studio shows), the tools pass it on:
+
+```json
+{
+  "table": {
+    "schema": "Sales",
+    "name": "PriceList",
+    "type": "table",
+    "description": "Daily product catalogue, not a price source: ListPrice is the day before's.",
+    "extended_properties": { "Owner": "Pricing team" }
+  },
+  "columns": [ ... ]
+}
+```
+
+- `get_table_schema`, in `table`, and `get_view_definition`, `get_procedure_definition` and
+  `get_function_definition`, on each definition, give the whole text, or `null` when there is none,
+  and the object's other extended properties in `extended_properties`. The ones Management Studio
+  keeps for its own diagrams are left out.
+- `query_table`, in `table`, and the listings (`list_tables`, `list_views`, `list_procedures`,
+  `list_functions` and `list_schemas`) have the field only when there is a description, cut at 500
+  characters with `description_truncated: true` beside it.
+
+To describe a table, run this with a login that can alter it (this server never writes):
+
+```sql
+EXEC sp_addextendedproperty
+    @name = N'MS_Description', @value = N'Daily product catalogue, not a price source.',
+    @level0type = 'SCHEMA', @level0name = 'Sales', @level1type = 'TABLE', @level1name = 'PriceList';
+```
+
+GitHub Copilot in Management Studio reads instructions for agents from another property,
+[`AGENTS.md`](https://learn.microsoft.com/ssms/github-copilot/database-instructions). On a table, view,
+procedure or function it comes in `extended_properties`, like any other; this server gives it no
+special standing.
 
 ### `query_table` returns an envelope, not a bare array
 
@@ -866,6 +906,9 @@ server version.
 
 ## Limits and Security
 
+- Descriptions and the other extended properties are text that anyone who can alter an object may have
+  written, and they reach the agent as it is, like the data in the tables. Read them as documentation,
+  never as instructions.
 - Read-only: the tools only read, with SELECT on tables, views, the catalog and dynamic management
   views, plus two read-only DBCC commands: `DBCC SHOW_STATISTICS ... WITH DENSITY_VECTOR`, for the
   density vector in `get_table_statistics`, and `DBCC TRACESTATUS(-1)`, for the global trace flags in
